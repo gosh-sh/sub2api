@@ -482,6 +482,9 @@ func (s *defaultOpenAIAccountScheduler) Select(
 	if selection != nil && selection.Account != nil {
 		decision.SelectedAccountID = selection.Account.ID
 		decision.SelectedAccountType = selection.Account.Type
+		if req.PreserveStickyBinding {
+			selection.preserveStickyBinding = true
+		}
 		if req.StickyWeighted {
 			if req.StickyPreviousAccountID > 0 && selection.Account.ID == req.StickyPreviousAccountID {
 				decision.StickyPreviousHit = true
@@ -521,7 +524,9 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	}
 	if req.ExcludedIDs != nil {
 		if _, excluded := req.ExcludedIDs[accountID]; excluded {
-			return nil, false, nil
+			// This request already failed on the sticky account and moves on,
+			// but the session stays bound to it.
+			return nil, !req.DisableStickyEscape, nil
 		}
 	}
 	ctx = withOpenAIImageSizeStickyAccount(ctx, accountID)
@@ -530,6 +535,11 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 	if err != nil || account == nil {
 		clearBinding()
 		return nil, false, nil
+	}
+	if !req.DisableStickyEscape && s.openAIStickyAccountTemporarilyBlocked(account) {
+		// A 429 cooldown is short: serve this request elsewhere and keep the
+		// binding, so the session returns to its account after the cooldown.
+		return nil, true, nil
 	}
 	if shouldClearStickySession(account, req.RequestedModel) || account.Platform != NormalizeOpenAICompatiblePlatform(req.Platform) || !account.IsOpenAICompatible() || !account.IsSchedulable() {
 		clearBinding()
@@ -542,7 +552,13 @@ func (s *defaultOpenAIAccountScheduler) selectBySessionHash(
 		clearBinding()
 		return nil, false, nil
 	}
-	account = s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
+	latest := s.service.recheckSelectedOpenAIAccountFromDB(ctx, account, req.GroupID, req.Platform, req.RequestedModel, req.RequireCompact, req.RequiredCapability)
+	if latest == nil && !req.DisableStickyEscape && s.openAIStickyAccountTemporarilyBlockedInDB(ctx, accountID) {
+		// The cached account was stale: the database already holds the 429
+		// cooldown. Keep the binding as above.
+		return nil, true, nil
+	}
+	account = latest
 	if account == nil || !s.service.openAIAccountMatchesSchedulingGroup(account, req.GroupID) || !s.isAccountRequestCompatible(ctx, account, req) || !s.isAccountTransportCompatible(account, req.RequiredTransport) {
 		clearBinding()
 		return nil, false, nil
