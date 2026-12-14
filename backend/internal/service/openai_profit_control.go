@@ -287,7 +287,13 @@ func attachSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult)
 // handler 在拿到选号结果后必须用返回的 ctx 做抢槽后终检
 // （ProfitControlVetoLatest / GatewayProfitControlVetoLatest）与准入后粘性
 // 绑定，否则这两步会因为看不到调度栈内安装的门而退化为空操作。
+// It also replays whether the selection keeps the session's binding, so the
+// handler does not move the session to an account that only serves this
+// request. A later selection on the same ctx replaces that mark.
 func ContextWithSelectionProfitGate(ctx context.Context, sel *AccountSelectionResult) context.Context {
+	if sel != nil {
+		ctx = withOpenAIStickyBindingPreserved(ctx, sel.preserveStickyBinding)
+	}
 	if sel == nil || sel.profitGate == nil {
 		return ctx
 	}
@@ -358,7 +364,7 @@ func (s *OpenAIGatewayService) BindStickySessionAfterProfitAdmission(ctx context
 	if sessionHash == "" || accountID <= 0 {
 		return nil
 	}
-	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) {
+	if preserveOpenAIGuardianParentBinding(ctx, sessionHash) || openAIStickyBindingPreserved(ctx) {
 		return nil
 	}
 	if !gatewayProfitControlGateActive(ctx) {

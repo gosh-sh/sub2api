@@ -662,6 +662,9 @@ type AccountSelectionResult struct {
 	// EffectiveGroup 与 SelectionCtx 携带 ClaudeCodeOnly 降级切换后实际生效的分组与选号上下文。
 	EffectiveGroup *Group
 	SelectionCtx   context.Context
+	// preserveStickyBinding marks a selection that serves the request away from
+	// the session's bound account; handler binds after admission must skip it.
+	preserveStickyBinding bool
 }
 
 // ProfitGateActive 报告本次选号是否处于利润门之下。
