@@ -80,10 +80,11 @@ type unexpectedEOFReader struct{}
 func (unexpectedEOFReader) Read([]byte) (int, error) { return 0, io.ErrUnexpectedEOF }
 
 type preContentFailoverScenario struct {
-	accounts    []service.Account
-	respond     func(call int) (*http.Response, error)
-	passthrough *service.ErrorPassthroughService
-	requestBody string
+	accounts     []service.Account
+	respond      func(call int) (*http.Response, error)
+	passthrough  *service.ErrorPassthroughService
+	requestBody  string
+	afterRequest func(*service.OpenAIGatewayService)
 }
 
 func preContentAccounts(count int) []service.Account {
@@ -155,6 +156,9 @@ func serveMessagesScenario(t *testing.T, sc preContentFailoverScenario) (*httpte
 	req := httptest.NewRequest(http.MethodPost, "/v1/messages", bytes.NewBufferString(requestBody))
 	req.Header.Set("Content-Type", "application/json")
 	router.ServeHTTP(rec, req)
+	if sc.afterRequest != nil {
+		sc.afterRequest(gateway)
+	}
 	return rec, upstream
 }
 

@@ -54,7 +54,8 @@ func writeOpenAIUpstreamClientError(c *gin.Context, statusCode int, body []byte,
 	if errType := strings.TrimSpace(gjson.GetBytes(body, "error.type").String()); errType != "" {
 		errorPayload["type"] = errType
 	}
-	if code := strings.TrimSpace(extractUpstreamErrorCode(body)); code != "" {
+	code := openAIPolicyClientErrorCode(c, strings.TrimSpace(extractUpstreamErrorCode(body)))
+	if code != "" {
 		errorPayload["code"] = code
 	}
 	if param := strings.TrimSpace(gjson.GetBytes(body, "error.param").String()); param != "" {

@@ -96,6 +96,7 @@ func (s *OpenAIGatewayService) ForwardAsChatCompletions(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ClearOpenAIPolicyRejection(c)
 	return s.forwardAsChatCompletions(ctx, c, account, body, promptCacheKey, defaultMappedModel, false)
 }
 
@@ -755,6 +756,7 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
 		// cyber_policy 致命不可重试：不 failover，以 Chat Completions 错误格式回写（F4），
 		// 标记供 handler 事后写风控/邮件/tokens=0 用量行。
+		markOpenAIPolicyRejection(c, account, payload)
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -814,7 +816,11 @@ func (s *OpenAIGatewayService) handleChatBufferedStreamingResponse(
 	// writeContentType 仅在头不存在时才设置，无法覆盖。这里显式 Set 强制改回 JSON，
 	// 否则下游"看头判流式"的中间层（如 new-api）会把本应聚合的 JSON 当成 SSE 处理。
 	c.Writer.Header().Set("Content-Type", "application/json; charset=utf-8")
-	c.JSON(http.StatusOK, chatResp)
+	code := OpenAIPolicyRejection(c)
+	if len(chatResp.Choices) > 0 && chatResp.Choices[0].FinishReason == code {
+		code = ""
+	}
+	c.JSON(http.StatusOK, openAIPolicyPayloadWithCode(chatResp, code, "error.code"))
 
 	result := &OpenAIForwardResult{
 		RequestID:                     requestID,
@@ -986,6 +992,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(event.Type)
 		if isTerminalEvent {
 			terminalEventType = strings.TrimSpace(event.Type)
+			reconcileOpenAISelectedTerminal(c, account, []byte(payload), terminalEventType)
 			if event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 			}
@@ -1050,10 +1057,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 				MarkResponseCommitted(c)
 			}
 			errorPayload, _ := json.Marshal(gin.H{
-				"error": gin.H{
-					"type":    defaultErrType,
-					"message": defaultMsg,
-				},
+				"error": OpenAIErrorObject(c, defaultErrType, defaultMsg),
 			})
 			if c != nil && c.Writer != nil && !c.Writer.Written() {
 				writeChatCompletionsError(c, defaultStatus, defaultErrType, defaultMsg)
@@ -1077,7 +1081,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if !clientDisconnected {
 			for _, chunk := range chunks {
 				refusalDetector.ObserveChatChunk(chunk)
-				sse, err := apicompat.ChatChunkToSSE(chunk)
+				sse, err := openAIChatChunkToSSE(c, chunk)
 				if err != nil {
 					logger.L().Warn("openai chat_completions stream: failed to marshal chunk",
 						zap.Error(err),
@@ -1134,7 +1138,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		if finalChunks := apicompat.FinalizeResponsesChatStream(state); len(finalChunks) > 0 && !clientDisconnected {
 			for _, chunk := range finalChunks {
 				refusalDetector.ObserveChatChunk(chunk)
-				sse, err := apicompat.ChatChunkToSSE(chunk)
+				sse, err := openAIChatChunkToSSE(c, chunk)
 				if err != nil {
 					continue
 				}
@@ -1217,7 +1221,7 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 		return resultWithUsage(), fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
-		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+		payload := openAICompatPolicyPayload(c, account, frame)
 		if strings.TrimSpace(payload) == "[DONE]" {
 			return false
 		}
@@ -1389,13 +1393,21 @@ func (s *OpenAIGatewayService) handleChatStreamingResponse(
 }
 
 // writeChatCompletionsError writes an error response in OpenAI Chat Completions format.
+func openAIChatChunkToSSE(c *gin.Context, chunk apicompat.ChatCompletionsChunk) (string, error) {
+	if code := OpenAIPolicyRejection(c); code != "" {
+		for _, choice := range chunk.Choices {
+			if choice.FinishReason != nil && *choice.FinishReason != code {
+				return openAIPolicyEventToSSE("", chunk, code, "error.code")
+			}
+		}
+	}
+	return apicompat.ChatChunkToSSE(chunk)
+}
+
 func writeChatCompletionsError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 

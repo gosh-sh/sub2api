@@ -257,6 +257,10 @@ func (s *OpenAIGatewayService) shouldFailoverLiveCreateError(account *Account, e
 		// 凭证读取和网络传输错误都可能只影响当前账号或代理。
 		return true
 	}
+	StopOpenAIPolicyFailover(nil, account, upstreamErr)
+	if upstreamErr.OpenAIPolicyCode != "" {
+		return false
+	}
 	return s.shouldFailoverOpenAIUpstreamResponse(account,
 		upstreamErr.StatusCode,
 		"",

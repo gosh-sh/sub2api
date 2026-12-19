@@ -58,6 +58,7 @@ type RelayTurnResult struct {
 	Usage                 Usage
 	RequestID             string
 	TerminalEventType     string
+	PolicyCode            string
 	StartedAt             time.Time
 	Duration              time.Duration
 	FirstTokenMs          *int
@@ -81,12 +82,15 @@ type RelayOptions struct {
 	StartClientAfterFirstDownstream bool
 	OnUsageParseFailure             func(eventType string, usageRaw string)
 	OnTurnComplete                  func(turn RelayTurnResult)
-	BeforeWriteClient               func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
-	BeforeClientWrite               func(msgType coderws.MessageType, payload []byte)
-	AfterClientWrite                func(msgType coderws.MessageType, payload []byte, writeErr error)
-	BeforeRelayCancel               func(exit RelayExit)
-	ReadClientFrame                 func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
-	OnTrace                         func(event RelayTraceEvent)
+	// ClassifyPolicyCode receives the pending bare error's policy code and
+	// whether the relay associates that error with the current event.
+	ClassifyPolicyCode func(eventType string, payload []byte, pendingBareErrorCode string, paired bool) string
+	BeforeWriteClient  func(msgType coderws.MessageType, payload []byte, wroteDownstream bool) error
+	BeforeClientWrite  func(msgType coderws.MessageType, payload []byte)
+	AfterClientWrite   func(msgType coderws.MessageType, payload []byte, writeErr error)
+	BeforeRelayCancel  func(exit RelayExit)
+	ReadClientFrame    func(ctx context.Context, clientConn FrameConn) (coderws.MessageType, []byte, error)
+	OnTrace            func(event RelayTraceEvent)
 	// IsFirstTokenEvent decides which upstream event marks the first token.
 	// Nil keeps the built-in delta-based rule.
 	IsFirstTokenEvent func(eventType string, message []byte) bool
@@ -119,6 +123,8 @@ type relayState struct {
 	turnTimingByID          map[string]*relayTurnTiming
 	activeTurn              *relayTurnTiming
 	pendingBareError        *observedUpstreamEvent
+	policyCode              string
+	classifyPolicyCode      func(eventType string, payload []byte, pendingBareErrorCode string, paired bool) string
 	isFirstTokenEvent       func(eventType string, message []byte) bool
 }
 
@@ -132,6 +138,7 @@ type relayExitSignal struct {
 type observedUpstreamEvent struct {
 	terminal            bool
 	eventType           string
+	policyCode          string
 	responseID          string
 	usage               Usage
 	startedAt           time.Time
@@ -185,7 +192,11 @@ func Relay(
 		firstMessageType = coderws.MessageText
 	}
 	startAt := nowFn()
-	state := &relayState{requestModel: result.RequestModel, isFirstTokenEvent: options.IsFirstTokenEvent}
+	state := &relayState{
+		requestModel:       result.RequestModel,
+		isFirstTokenEvent:  options.IsFirstTokenEvent,
+		classifyPolicyCode: options.ClassifyPolicyCode,
+	}
 	if isClientResponseCreateFrame(firstMessageType, firstClientMessage) {
 		firstTurnStartedAt := options.FirstTurnStartedAt
 		if firstTurnStartedAt.IsZero() {
@@ -575,6 +586,16 @@ func runUpstreamToClient(
 			return
 		}
 		markActivity()
+		if msgType == coderws.MessageText && state != nil && state.classifyPolicyCode != nil {
+			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
+			pendingCode := ""
+			paired := false
+			if pending := state.pendingBareError; pending != nil {
+				pendingCode = pending.policyCode
+				paired = !shouldFinalizePendingBareError(state, payload, eventType)
+			}
+			state.policyCode = state.classifyPolicyCode(eventType, payload, pendingCode, paired)
+		}
 		if beforeWriteClient != nil {
 			wroteDownstreamInTurn := wroteDownstream
 			if state != nil {
@@ -781,6 +802,7 @@ func observeUpstreamMessage(
 	parsedUsage := parseUsageAndAccumulate(state, message, eventType, onUsageParseFailure)
 	observed := observedUpstreamEvent{
 		eventType:  eventType,
+		policyCode: state.policyCode,
 		responseID: responseID,
 		usage:      parsedUsage,
 	}
@@ -904,6 +926,7 @@ func emitTurnComplete(
 		Usage:                 observed.usage,
 		RequestID:             responseID,
 		TerminalEventType:     observed.eventType,
+		PolicyCode:            observed.policyCode,
 		StartedAt:             observed.startedAt,
 		Duration:              observed.duration,
 		FirstTokenMs:          openAIWSRelayCloneIntPtr(observed.firstToken),

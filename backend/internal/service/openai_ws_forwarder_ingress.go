@@ -1192,6 +1192,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 				mappedModelBytes = []byte(mappedModel)
 			}
 		}
+		var pendingGenericFailureEffects []func()
+		settleGenericFailureEffects := func() {
+			if OpenAIPolicyRejection(c) == "" {
+				for _, apply := range pendingGenericFailureEffects {
+					apply()
+				}
+			}
+			pendingGenericFailureEffects = nil
+		}
+		defer settleGenericFailureEffects()
 		for {
 			upstreamMessage, readErr := lease.ReadMessageWithContextTimeout(ctx, s.openAIWSReadTimeout())
 			if readErr != nil {
@@ -1221,13 +1231,26 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if openAIWSMessageShouldParseUsage(eventType, upstreamMessage) {
 				parseOpenAIWSResponseUsageFromCompletedEvent(upstreamMessage, &usage)
 			}
+			if eventType == "response.incomplete" {
+				observeOpenAIPolicyEvent(c, account, upstreamMessage, eventType)
+			}
 			if eventType == "error" || eventType == "response.failed" {
+				observeOpenAIPolicyEvent(c, account, upstreamMessage, eventType)
 				markOpenAICyberPolicyEvent(c, upstreamMessage, http.StatusOK, &usage)
 			}
 			terminateOnRelayedError := false
 			if eventType == "error" {
-				s.handleOpenAIWSErrorEventTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(upstreamMessage)
+				deferGenericFailure := account.Platform == PlatformOpenAI && (isGenericOpenAIErrorCode(errCodeRaw) || len(pendingGenericFailureEffects) > 0) &&
+					(wroteDownstream || !isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw))
+				if deferGenericFailure && OpenAIPolicyRejection(c) == "" && openAIWSPayloadTransientStatus(upstreamMessage) != 0 {
+					failurePayload := append([]byte(nil), upstreamMessage...)
+					pendingGenericFailureEffects = append(pendingGenericFailureEffects, func() {
+						s.handleOpenAIWSErrorEventTransientFailure(ctx, c, account, mappedModel, lease.HandshakeHeaders(), failurePayload)
+					})
+				} else if !deferGenericFailure {
+					s.handleOpenAIWSErrorEventTransientFailure(ctx, c, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+				}
 				statusCode := openAIWSRejectedFieldRetryHTTPStatus(upstreamMessage)
 				if !wroteDownstream && statusCode == http.StatusBadRequest && rejectedFieldRetryState != nil {
 					retryBody, retryReason, changed, retryErr := normalizeOpenAIResponsesRejectedFieldRetryBody(
@@ -1252,7 +1275,16 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						}
 					}
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+				if OpenAIPolicyRejection(c) == "" {
+					if deferGenericFailure && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
+						failurePayload := append([]byte(nil), upstreamMessage...)
+						pendingGenericFailureEffects = append(pendingGenericFailureEffects, func() {
+							s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), failurePayload, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+						})
+					} else if !deferGenericFailure {
+						s.persistOpenAIWSRateLimitSignal(ctx, account, lease.HandshakeHeaders(), upstreamMessage, errCodeRaw, errTypeRaw, errMsgRaw, mappedModel)
+					}
+				}
 				fallbackReason, _ := classifyOpenAIWSErrorEventFromRaw(errCodeRaw, errTypeRaw, errMsgRaw)
 				if fallbackReason == openAIWSFallbackReasonInvalidEncryptedContent {
 					// 记录被上游拒绝的密文摘要；错误照旧透传，下一轮进场时按摘要预剥离。
@@ -1377,6 +1409,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 						clientMessage = stripped
 					}
 				}
+				if patched, changed := policyClientFrameCode(c, account, clientMessage, eventType); changed {
+					clientMessage = patched
+				}
 				if err := writeClientMessage(clientMessage); err != nil {
 					if isOpenAIWSClientDisconnectError(err) {
 						clientDisconnected = true
@@ -1404,7 +1439,9 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 			if isTerminalEvent || terminateOnRelayedError {
 				terminalEvent := "error"
 				if isTerminalEvent {
-					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
+					reconcileOpenAISelectedTerminal(c, account, upstreamMessage, normalizeOpenAIWSTerminalEvent(eventType))
+					settleGenericFailureEffects()
+					terminalEvent = s.handleOpenAIWSTerminalTransientFailure(ctx, c, account, mappedModel, lease.HandshakeHeaders(), upstreamMessage)
 				}
 				// 客户端已断连时，上游连接的 session 状态不可信，标记 broken 避免回池复用。
 				if clientDisconnected {
@@ -1675,6 +1712,7 @@ func (s *OpenAIGatewayService) ProxyResponsesWebSocketFromClient(
 		return true
 	}
 	for {
+		ClearOpenAIPolicyRejection(c)
 		if turn > 1 && !skipBeforeTurn && hooks != nil && hooks.BeforeRequest != nil {
 			if err := hooks.BeforeRequest(turn, currentClientPayload, currentOriginalModel); err != nil {
 				return err

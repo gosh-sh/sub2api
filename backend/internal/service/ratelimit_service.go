@@ -300,6 +300,7 @@ const (
 // CheckErrorPolicy 检查自定义错误码和临时不可调度规则。
 // 自定义错误码开启时覆盖后续所有逻辑（包括临时不可调度）。
 func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) ErrorPolicyResult {
+	policyRejection := openAIPolicyRejectionCode(account, responseBody) != ""
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
 	if account.IsCustomErrorCodesEnabled() {
 		if account.ShouldHandleErrorCode(statusCode) {
@@ -312,7 +313,7 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 		// 池模式只跳过默认账号状态处理；管理员显式配置的临时不可调度规则仍应生效。
 		// 401 只在非凭据级且命中显式模型级规则时由规则处理，其余保留现有认证错误语义。
 		if tempUnschedRulesApply(account, statusCode, responseBody, tempUnschedulableModel(ctx, nil)) &&
-			s.tryTempUnschedulable(ctx, account, statusCode, responseBody) {
+			s.evaluateTempUnschedulable(ctx, account, statusCode, responseBody, policyRejection) {
 			return ErrorPolicyTempUnscheduled
 		}
 		return ErrorPolicySkipped
@@ -322,7 +323,7 @@ func (s *RateLimitService) CheckErrorPolicy(ctx context.Context, account *Accoun
 	if statusCode == 529 {
 		return ErrorPolicyMatched
 	}
-	if s.tryTempUnschedulable(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel)) {
+	if s.evaluateTempUnschedulable(ctx, account, statusCode, responseBody, policyRejection, firstRequestedModel(requestedModel)) {
 		return ErrorPolicyTempUnscheduled
 	}
 	return ErrorPolicyNone
@@ -2421,6 +2422,10 @@ func (s *RateLimitService) GetTempUnschedStatus(ctx context.Context, accountID i
 }
 
 func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
+	return s.handleTempUnschedulable(ctx, account, statusCode, responseBody, false, requestedModel...)
+}
+
+func (s *RateLimitService) handleTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, preview bool, requestedModel ...string) bool {
 	if account == nil {
 		return false
 	}
@@ -2431,7 +2436,7 @@ func (s *RateLimitService) HandleTempUnschedulable(ctx context.Context, account 
 		return false
 	}
 	ctx = withTempUnschedulableModel(ctx, requestedModel)
-	return s.tryTempUnschedulable(ctx, account, statusCode, responseBody, firstRequestedModel(requestedModel))
+	return s.evaluateTempUnschedulable(ctx, account, statusCode, responseBody, preview, firstRequestedModel(requestedModel))
 }
 
 func (s *RateLimitService) HandleOpenAIImageRateLimit(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte) bool {
@@ -2838,6 +2843,12 @@ func matchTempUnschedulableRules(account *Account, statusCode int, responseBody 
 }
 
 func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, requestedModel ...string) bool {
+	return s.evaluateTempUnschedulable(ctx, account, statusCode, responseBody, false, requestedModel...)
+}
+
+// A policy rejection may still have followed the configured failover response
+// path. Evaluate the original rule without cooling the selected account.
+func (s *RateLimitService) evaluateTempUnschedulable(ctx context.Context, account *Account, statusCode int, responseBody []byte, preview bool, requestedModel ...string) bool {
 	if account == nil {
 		return false
 	}
@@ -2869,6 +2880,12 @@ func (s *RateLimitService) tryTempUnschedulable(ctx context.Context, account *Ac
 		}
 	}
 	for _, match := range matches {
+		if preview {
+			if match.rule.DurationMinutes > 0 {
+				return true
+			}
+			continue
+		}
 		if s.triggerTempUnschedulable(ctx, account, match.rule, match.ruleIndex, statusCode, match.matchedKeyword, responseBody, modelKey) {
 			return true
 		}

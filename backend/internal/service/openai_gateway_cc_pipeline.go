@@ -118,6 +118,7 @@ func (s *OpenAIGatewayService) failoverOpenAIUpstreamHTTPError(
 	upstreamMsg string,
 	upstreamModel string,
 ) *UpstreamFailoverError {
+	markOpenAIPolicyRejection(c, account, respBody)
 	shouldFailover := s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody)
 	tempUnscheduled := false
 	if c != nil && account != nil && account.Platform != PlatformGrok && !shouldFailover && !IsResponseCommitted(c) && s.rateLimitService != nil {
@@ -321,8 +322,31 @@ func (s *OpenAIGatewayService) scanCCStream(
 	var st ccStreamScanState
 
 	scanner := s.newUpstreamSSEScanner(resp.Body)
+	trackPolicy := account != nil && account.Platform == PlatformOpenAI
+	pendingEventType := ""
+	contentFiltered := false
+	var partialPolicyEvent openAISSEPartialJSON
 	for scanner.Scan() {
 		line := scanner.Text()
+		var assembledPolicyPayload []byte
+		if trackPolicy {
+			if eventType, ok := extractOpenAISSEEventLine(line); ok {
+				partialPolicyEvent.take()
+				pendingEventType = eventType
+			} else if strings.TrimSpace(line) == "" {
+				partialPolicyEvent.take()
+				pendingEventType = ""
+			}
+			if accepted, complete := partialPolicyEvent.appendLine(line); accepted {
+				if complete {
+					assembledPolicyPayload = []byte(partialPolicyEvent.data)
+					partialPolicyEvent.take()
+				}
+			} else {
+				partialPolicyEvent.take()
+				partialPolicyEvent.start(line)
+			}
+		}
 		// Ollama Cloud DeepSeek 出站：在解析成 chunk 之前把 reasoning/thinking 归一化
 		// 成 reasoning_content，让协议转换器看到与官方 DeepSeek 完全一致的形态。
 		line = applyRawChatCompletionsReasoningCompatSSELine(account, upstreamModel, line)
@@ -337,6 +361,10 @@ func (s *OpenAIGatewayService) scanCCStream(
 		if payload == "[DONE]" {
 			st.SawDone = true
 			break
+		}
+		contentFiltered = observeOpenAIChatPolicyOutcome(c, account, []byte(payload), pendingEventType, contentFiltered)
+		if assembledPolicyPayload != nil {
+			contentFiltered = observeOpenAIChatPolicyOutcome(c, account, assembledPolicyPayload, pendingEventType, contentFiltered)
 		}
 		// 观察上游 CC chunk 回显的 model / service_tier（计费以回显为准）。
 		// CC chunk 无 type 字段，按 untyped payload 观察（上游约束：只有终止
@@ -402,6 +430,8 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 		return nil, OpenAIUsage{}, fmt.Errorf("read upstream body: %w", err)
 	}
 
+	observeOpenAIChatPolicyOutcome(c, account, respBody, "", false)
+
 	// Ollama Cloud DeepSeek 出站：在解析成结构体之前把 message/delta 里的
 	// reasoning/thinking 归一化成 reasoning_content，让协议转换器看到与官方
 	// DeepSeek 完全一致的形态。
@@ -430,9 +460,6 @@ func (s *OpenAIGatewayService) readCCUpstreamJSONResponse(
 func writeOpenAIResponsesFallbackError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
 	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
