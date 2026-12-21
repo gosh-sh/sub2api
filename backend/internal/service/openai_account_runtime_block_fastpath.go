@@ -90,6 +90,12 @@ func isOpenAIAccount(account *Account) bool {
 // handleOpenAIAccountUpstreamError expects canonicalModel to be the model used
 // for scheduling after applying account mapping exactly once.
 func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, canonicalModel ...string) bool {
+	return s.handleOpenAIAccountUpstreamErrorWithPolicy(ctx, account, statusCode, headers, responseBody, openAIPolicyRejectionCode(account, responseBody) != "", canonicalModel...)
+}
+
+// The caller may have already observed a structured policy code before a
+// protocol adapter rebuilt the error body. Retain the original body for rules.
+func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamErrorWithPolicy(ctx context.Context, account *Account, statusCode int, headers http.Header, responseBody []byte, policyRejection bool, canonicalModel ...string) bool {
 	if account != nil && account.Platform == PlatformGrok && isGrokContentPolicyRejection(statusCode, responseBody) {
 		return false
 	}
@@ -110,7 +116,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 			if len(matches) > 0 && matches[0].rule.Scope == TempUnschedScopeModel {
 				stateCtx, cancel := openAIAccountStateContext(ctx)
 				defer cancel()
-				return s.rateLimitService.HandleTempUnschedulable(stateCtx, account, statusCode, ruleBody, model)
+				return s.rateLimitService.handleTempUnschedulable(stateCtx, account, statusCode, ruleBody, policyRejection, model)
 			}
 		}
 		return false
@@ -118,6 +124,9 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	stateCtx, cancel := openAIAccountStateContext(ctx)
 	defer cancel()
 	if account != nil && account.Platform == PlatformOpenAI && isOpenAIHTTPUpstreamAccessStateError(statusCode, "", responseBody) {
+		if policyRejection {
+			return true
+		}
 		message := "OpenAI upstream account or workspace is unavailable"
 		if upstreamMsg := strings.TrimSpace(extractUpstreamErrorMessage(responseBody)); upstreamMsg != "" {
 			message = upstreamMsg
@@ -136,7 +145,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	}
 
 	if isOpenAIImageRateLimitError(statusCode, responseBody) {
-		if s != nil && s.rateLimitService != nil {
+		if !policyRejection && s != nil && s.rateLimitService != nil {
 			_ = s.rateLimitService.HandleOpenAIImageRateLimit(stateCtx, account, statusCode, headers, responseBody)
 		}
 		return false
@@ -147,7 +156,7 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 	// image capability. Gated on the self-built marker: passthrough clients control
 	// their own tools/tool_choice and could otherwise poison a healthy account.
 	if isOpenAIImagesSelfBuiltRequest(ctx) && isOpenAIImageCapabilityLossError(statusCode, responseBody) {
-		if s != nil && s.rateLimitService != nil {
+		if !policyRejection && s != nil && s.rateLimitService != nil {
 			_ = s.rateLimitService.HandleOpenAIImageCapabilityLoss(stateCtx, account, statusCode, responseBody)
 		}
 		return false
@@ -155,6 +164,29 @@ func (s *OpenAIGatewayService) handleOpenAIAccountUpstreamError(ctx context.Cont
 
 	if s == nil || account == nil {
 		return false
+	}
+	if policyRejection {
+		if s.rateLimitService == nil || !account.ShouldHandleErrorCode(statusCode) {
+			return false
+		}
+		// Preserve the legacy response path chosen by a matching rule and
+		// skip the account-state mutation for this request-scoped rejection.
+		model := firstRequestedModel(canonicalModel)
+		stateCtx = withTempUnschedulableModel(stateCtx, canonicalModel)
+		if tempUnschedRulesApply(account, statusCode, responseBody, model) &&
+			s.rateLimitService.evaluateTempUnschedulable(stateCtx, account, statusCode, responseBody, true, model) {
+			return true
+		}
+		// HandleUpstreamError's default custom-code branch (and 529) used
+		// to stop scheduling. Retain its exhausted-response route without
+		// changing account state. The explicitly handled statuses keep
+		// their existing primary HTTP classification.
+		switch statusCode {
+		case http.StatusBadRequest, http.StatusUnauthorized, http.StatusPaymentRequired, http.StatusForbidden, http.StatusTooManyRequests:
+			return false
+		default:
+			return account.IsCustomErrorCodesEnabled()
+		}
 	}
 	// Team 联动熔断必须先于 model-not-found 与账户级临时不可调度规则的早退。
 	if s.rateLimitService != nil {

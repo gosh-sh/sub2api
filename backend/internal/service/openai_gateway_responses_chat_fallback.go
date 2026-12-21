@@ -201,7 +201,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsResponses(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
-	c.JSON(http.StatusOK, responsesResp)
+	c.JSON(http.StatusOK, openAIPolicyPayloadWithCode(responsesResp, OpenAIPolicyRejection(c), "error.code"))
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,
@@ -252,6 +252,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsResponses(
 		writeStreamHeaders()
 		for _, event := range events {
 			sse, err := apicompat.ResponsesEventToSSE(event)
+			if code := OpenAIPolicyRejection(c); code != "" && (event.Type == "response.completed" || event.Type == "response.incomplete") {
+				sse, err = openAIPolicyEventToSSE(event.Type, event, code, "response.error.code")
+			}
 			if err != nil {
 				logger.L().Warn("openai responses chat fallback: failed to marshal stream event",
 					zap.Error(err),

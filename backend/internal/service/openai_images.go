@@ -750,6 +750,7 @@ func (s *OpenAIGatewayService) ForwardImages(
 	parsed *OpenAIImagesRequest,
 	channelMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ClearOpenAIPolicyRejection(c)
 	if parsed == nil {
 		return nil, fmt.Errorf("parsed images request is required")
 	}
@@ -859,6 +860,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 			s.coolOpenAIImagesInsufficientBalance(upstreamCtx, account)
 			return nil, newOpenAIImagesInsufficientBalanceFailoverError(resp.StatusCode, resp.Header, respBody)
 		}
+		markOpenAIPolicyRejection(c, account, respBody)
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMsg, respBody) {
 			appendOpsUpstreamError(c, OpsUpstreamErrorEvent{
 				ProxyID:            opsUpstreamProxyID(account),
@@ -890,7 +892,7 @@ func (s *OpenAIGatewayService) forwardOpenAIImagesAPIKey(
 	var imageCount int
 	var firstTokenMs *int
 	if parsed.Stream && isEventStreamResponse(resp.Header) {
-		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil)
+		streamUsage, streamCount, streamSizes, ttft, err := s.handleOpenAIImagesStreamingResponse(resp, c, startTime, nil, account)
 		if err != nil {
 			if streamCount > 0 {
 				return &OpenAIForwardResult{
@@ -1115,6 +1117,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 	if err != nil {
 		return OpenAIUsage{}, 0, nil, err
 	}
+	observeOpenAIRawImagesPolicy(c, account, body, "")
 	body = s.backfillOpenAIImagesB64JSON(ctx, account, parsed, body)
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := "application/json"
@@ -1123,7 +1126,8 @@ func (s *OpenAIGatewayService) handleOpenAIImagesNonStreamingResponse(
 			contentType = upstreamType
 		}
 	}
-	c.Data(resp.StatusCode, contentType, body)
+	clientBody, _ := patchOpenAIClientPolicyPayload(body, openAIPolicyRejectionCode(account, body))
+	c.Data(resp.StatusCode, contentType, clientBody)
 
 	usage, _ := extractOpenAIUsageFromJSONBytes(body)
 	return usage, extractOpenAIImageCountFromJSONBytes(body), collectOpenAIResponseImageOutputSizesFromJSONBytes(body), nil
@@ -1134,6 +1138,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	c *gin.Context,
 	startTime time.Time,
 	direct *OpenAIImagesRequest,
+	account *Account,
 ) (OpenAIUsage, int, []string, *int, error) {
 	responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	contentType := strings.TrimSpace(resp.Header.Get("Content-Type"))
@@ -1172,6 +1177,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		if clientDisconnected || len(pendingRawLines) == 0 {
 			return
 		}
+		patchOpenAIClientPolicySSELines(account, pendingRawLines)
 		for _, line := range pendingRawLines {
 			if _, writeErr := io.WriteString(c.Writer, line); writeErr != nil {
 				clientDisconnected = true
@@ -1184,6 +1190,7 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 	}
 	defer discardRawEvent()
 	var streamErr error
+	var flatPolicyCode string
 	finish := func() error {
 		if direct == nil {
 			return nil
@@ -1191,13 +1198,16 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		if streamErr != nil {
 			return streamErr
 		}
+		if flatPolicyCode != "" {
+			c.Set(openAIPolicyRejectionKey, flatPolicyCode)
+		}
 		if !seenSSEData || imageCounter.Count() == 0 {
 			return newOpenAIUpstreamStreamReadError(ErrOpenAIUpstreamStreamTruncated)
 		}
 		return nil
 	}
 
-	processSSEData := func(dataBytes []byte) {
+	processSSEData := func(eventName string, dataBytes []byte) {
 		if streamErr != nil {
 			return
 		}
@@ -1211,8 +1221,15 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 		}
 		mergeOpenAIUsage(&usage, dataBytes)
 		imageCounter.AddSSEData(dataBytes)
-		if direct == nil || string(dataBytes) == "[DONE]" {
+		if direct == nil {
+			observeOpenAIRawImagesPolicy(c, account, dataBytes, eventName)
 			return
+		}
+		if string(dataBytes) == "[DONE]" {
+			return
+		}
+		if account != nil && account.Platform == PlatformOpenAI {
+			flatPolicyCode = observeOpenAIImagesPolicyCode(flatPolicyCode, dataBytes, eventName)
 		}
 		if directUsage, ok := codexDirectImagesUsage(dataBytes); ok {
 			mergeOpenAIUsageNonZero(&usage, directUsage)
@@ -1221,9 +1238,15 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			observer.Observe(gjson.GetBytes(dataBytes, "model").String(), strings.HasSuffix(gjson.GetBytes(dataBytes, "type").String(), ".completed"))
 		}
 		if upstreamErr := openAIImagesUpstreamErrorFromSSEPayload(dataBytes); upstreamErr != nil {
+			preserveOpenAIImagesPairedPolicyCode(upstreamErr, flatPolicyCode)
+			markOpenAIImagesPolicyRejection(c, account, upstreamErr)
 			streamErr = upstreamErr
 			if IsOpenAIImagesRetryableUpstreamError(upstreamErr) && imageCounter.Count() == 0 {
 				return
+			}
+			eventType := gjson.GetBytes(dataBytes, "type").String()
+			if patched, changed := policyClientFrameCode(c, account, dataBytes, eventType); changed {
+				dataBytes = patched
 			}
 		}
 		if !gjson.ValidBytes(dataBytes) {
@@ -1281,8 +1304,8 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				flushRawEvent()
 			}
 		}
+		sseData.AddLine(trimmedLine, processSSEData)
 		if _, ok := extractOpenAISSEDataLine(trimmedLine); ok || strings.TrimSpace(trimmedLine) == "" {
-			sseData.AddLine(trimmedLine, processSSEData)
 			return
 		}
 		if !seenSSEData && !fallbackTooLarge {
@@ -1310,6 +1333,10 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			// paid image is neither discarded nor retried on another account.
 			results, err := parseCodexDirectImagesResponse(body)
 			if err != nil {
+				var upstreamErr *OpenAIImagesUpstreamError
+				if errors.As(err, &upstreamErr) {
+					markOpenAIImagesPolicyRejection(c, account, upstreamErr)
+				}
 				streamErr = err
 				return
 			}
@@ -1320,10 +1347,11 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 				if i == len(results)-1 {
 					eventUsage = usageRaw
 				}
-				processSSEData(buildOpenAIImagesStreamCompletedPayload(openAIImagesStreamPrefix(direct)+".completed", result, direct.ResponseFormat, createdAt, eventUsage))
+				processSSEData("", buildOpenAIImagesStreamCompletedPayload(openAIImagesStreamPrefix(direct)+".completed", result, direct.ResponseFormat, createdAt, eventUsage))
 			}
 			return
 		}
+		observeOpenAIRawImagesPolicy(c, account, body, "")
 		mergeOpenAIUsage(&usage, body)
 		imageCounter.AddJSONResponse(body)
 	}
@@ -1346,6 +1374,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			}
 			if err != nil {
 				flushSSEEvent()
+				if streamErr == nil && flatPolicyCode != "" {
+					c.Set(openAIPolicyRejectionKey, flatPolicyCode)
+				}
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, err
 			}
 		}
@@ -1436,6 +1467,9 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 					return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, ev.err
 				}
 				flushSSEEvent()
+				if streamErr == nil && flatPolicyCode != "" {
+					c.Set(openAIPolicyRejectionKey, flatPolicyCode)
+				}
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, ev.err
 			}
 			processLine(ev.line)
@@ -1444,11 +1478,18 @@ func (s *OpenAIGatewayService) handleOpenAIImagesStreamingResponse(
 			if time.Since(lastRead) < streamInterval {
 				continue
 			}
+			if flatPolicyCode != "" {
+				c.Set(openAIPolicyRejectionKey, flatPolicyCode)
+			}
 			if clientDisconnected {
 				return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, fmt.Errorf("image stream incomplete after timeout")
 			}
 			logger.LegacyPrintf("service.openai_gateway", "[OpenAI] Images stream data interval timeout: interval=%s", streamInterval)
-			_ = s.writeOpenAIImagesStreamEvent(c, flusher, "error", buildOpenAIImagesStreamErrorBody(fmt.Sprintf("upstream image stream idle for %s", streamInterval)))
+			errorBody := buildOpenAIImagesStreamErrorBody(fmt.Sprintf("upstream image stream idle for %s", streamInterval))
+			if account != nil && account.Platform == PlatformOpenAI && OpenAIPolicyRejection(c) != "" {
+				errorBody, _ = sjson.SetBytes(errorBody, "error.code", OpenAIPolicyRejection(c))
+			}
+			_ = s.writeOpenAIImagesStreamEvent(c, flusher, "error", errorBody)
 			return usage, imageCounter.Count(), imageCounter.Sizes(), firstTokenMs, fmt.Errorf("image stream data interval timeout")
 		case <-keepaliveCh:
 			if clientDisconnected || time.Since(lastDownstreamWriteAt) < keepaliveInterval {

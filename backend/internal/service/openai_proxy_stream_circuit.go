@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
+	"github.com/gin-gonic/gin"
 	"go.uber.org/zap"
 )
 
@@ -250,7 +251,11 @@ func openAIProxyStreamCircuitKeyForAccount(account *Account) (openAIProxyStreamC
 	return openAIProxyStreamCircuitKey{accountID: account.ID, proxyID: *account.ProxyID}, true
 }
 
-func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(account *Account, streamErr error, upstreamRequestID string) {
+func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(c *gin.Context, account *Account, streamErr error, upstreamRequestID string) {
+	// A recognized request rejection must not quarantine its subscription.
+	if OpenAIPolicyRejection(c) != "" {
+		return
+	}
 	key, ok := openAIProxyStreamCircuitKeyForAccount(account)
 	if !ok || streamErr == nil || errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 		return
@@ -270,7 +275,10 @@ func (s *OpenAIGatewayService) recordOpenAIProxyStreamDisconnect(account *Accoun
 	)
 }
 
-func (s *OpenAIGatewayService) clearOpenAIProxyStreamDisconnect(account *Account) {
+func (s *OpenAIGatewayService) clearOpenAIProxyStreamDisconnect(c *gin.Context, account *Account) {
+	if OpenAIPolicyRejection(c) != "" {
+		return
+	}
 	key, ok := openAIProxyStreamCircuitKeyForAccount(account)
 	if !ok {
 		return

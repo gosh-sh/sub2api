@@ -420,6 +420,7 @@ func (s *OpenAIGatewayService) newOpenAIAccountFailoverErrorWithClassificationHe
 		upstreamMsg,
 		retryableOnSameAccount,
 	)
+	StopOpenAIPolicyFailover(nil, account, failoverErr)
 	if shouldDisable && account != nil && account.Platform == PlatformOpenAI && failoverErr.RequestScopedTransient {
 		// A configured model cooldown takes precedence over capacity-shed replay.
 		failoverErr.RetryableOnSameAccount = false
@@ -552,6 +553,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(ctx, account, body)
+	markOpenAIPolicyRejection(c, account, body)
 
 	// cyber_policy 硬阻断：透传上游原始错误体给客户端（不重包成通用 502），不冷却账号。
 	// 当前请求恒透传（需求1）；标记供 handler 事后写风控/邮件。400 cyber 不可 failover
@@ -569,7 +571,8 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		if contentType == "" {
 			contentType = "application/json"
 		}
-		c.Data(resp.StatusCode, contentType, body)
+		clientBody, _ := patchOpenAIClientPolicyPayload(body, openAIPolicyRejectionCode(account, body))
+		c.Data(resp.StatusCode, contentType, clientBody)
 		if cyberMsg == "" {
 			return nil, fmt.Errorf("openai cyber_policy: %d", resp.StatusCode)
 		}
@@ -647,10 +650,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	); matched {
 		MarkResponseCommitted(c)
 		c.JSON(status, gin.H{
-			"error": gin.H{
-				"type":    errType,
-				"message": errMsg,
-			},
+			"error": OpenAIErrorObject(c, errType, errMsg),
 		})
 		if upstreamMsg == "" {
 			upstreamMsg = errMsg
@@ -677,10 +677,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		})
 		MarkResponseCommitted(c)
 		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": gin.H{
-				"type":    "upstream_error",
-				"message": "Upstream gateway error",
-			},
+			"error": OpenAIErrorObject(c, "upstream_error", "Upstream gateway error"),
 		})
 		if upstreamMsg == "" {
 			return nil, fmt.Errorf("upstream error: %d (not in custom error codes)", resp.StatusCode)
@@ -715,12 +712,14 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 		Detail:             upstreamDetail,
 	})
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{
+		failure := &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}
+		StopOpenAIPolicyFailover(c, account, failure)
+		return nil, failure
 	}
 
 	MarkResponseCommitted(c)
@@ -791,10 +790,7 @@ func (s *OpenAIGatewayService) handleErrorResponse(
 	SetUpstreamRateLimitRetryAfter(c, resp.StatusCode, resp.Header, body, s.cfg)
 
 	c.JSON(statusCode, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": errMsg,
-		},
+		"error": OpenAIErrorObject(c, errType, errMsg),
 	})
 
 	if upstreamMsg == "" {
@@ -821,6 +817,7 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 ) (*OpenAIForwardResult, error) {
 	body := s.readUpstreamErrorBody(resp)
 	body = s.redactAgentIdentitySensitiveBody(context.Background(), account, body)
+	markOpenAIPolicyRejection(c, account, body)
 
 	// cyber_policy：兼容路径（Chat Completions / Anthropic）以各自格式回写错误，
 	// 不原样透传 responses 格式的 cyber body（否则对下游格式不合法）。cyber 是上游网络
@@ -932,12 +929,14 @@ func (s *OpenAIGatewayService) handleCompatErrorResponse(
 		Detail:             upstreamDetail,
 	})
 	if shouldDisable {
-		return nil, &UpstreamFailoverError{
+		failure := &UpstreamFailoverError{
 			StatusCode:             resp.StatusCode,
 			ResponseBody:           body,
 			ResponseHeaders:        resp.Header.Clone(),
 			RetryableOnSameAccount: false,
 		}
+		StopOpenAIPolicyFailover(c, account, failure)
+		return nil, failure
 	}
 
 	MarkResponseCommitted(c)

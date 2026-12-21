@@ -369,7 +369,7 @@ func TestOpenAIWSStandaloneFailedStructured403AppliesAccountSideEffectsOnce(t *t
 	account := &Account{ID: 923, Platform: PlatformOpenAI, Type: AccountTypeOAuth}
 	failed := []byte(`{"type":"response.failed","response":{"error":{"type":"permission_error","code":"invalid_api_key","status_code":403,"message":"credential rejected"}}}`)
 
-	require.True(t, svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), account, "gpt-5", nil, failed))
+	require.True(t, svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), nil, account, "gpt-5", nil, failed))
 	require.Equal(t, 1, repo.setErrorCalls)
 	require.True(t, svc.isOpenAIAccountRuntimeBlocked(account))
 }
@@ -381,9 +381,9 @@ func TestOpenAIWSPairedStructured403SideEffectsCanBeDeduplicated(t *testing.T) {
 	errorEvent := []byte(`{"type":"error","error":{"code":"workspace_suspended","status_code":403,"message":"workspace is suspended"}}`)
 	failedEvent := []byte(`{"type":"response.failed","response":{"error":{"code":"workspace_suspended","status_code":403,"message":"workspace is suspended"}}}`)
 
-	applied := svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), account, "gpt-5", nil, errorEvent)
+	applied := svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), nil, account, "gpt-5", nil, errorEvent)
 	if !applied {
-		applied = svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), account, "gpt-5", nil, failedEvent)
+		applied = svc.handleOpenAIWSFailureAccountSideEffects(context.Background(), nil, account, "gpt-5", nil, failedEvent)
 	}
 
 	require.True(t, applied)

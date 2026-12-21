@@ -186,7 +186,7 @@ func (s *OpenAIGatewayService) bufferChatCompletionsAsAnthropic(
 	if s.responseHeaderFilter != nil {
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
-	c.JSON(http.StatusOK, anthropicResp)
+	c.JSON(http.StatusOK, openAIPolicyPayloadWithCode(anthropicResp, OpenAIPolicyRejection(c), "error.code"))
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,
@@ -250,6 +250,15 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	usage := scan.Usage
 
 	if scan.Err != nil {
+		// The handler does not append another error after a message has started.
+		// Preserve the read failure while communicating an observed policy code.
+		if code := OpenAIPolicyRejection(c); code != "" && !clientDisconnected && c.Writer.Written() {
+			if event, err := openAIPolicyEventToSSE("error", gin.H{"type": "error"}, code, "error.code"); err == nil {
+				if _, err := fmt.Fprint(c.Writer, event); err == nil {
+					c.Writer.Flush()
+				}
+			}
+		}
 		// Broken upstream read: skip finalization so no synthetic message_stop
 		// masks the truncation, and surface the error to flag usage incomplete
 		// (mirrors forwardResponsesViaRawChatCompletions).
@@ -277,6 +286,9 @@ func (s *OpenAIGatewayService) streamChatCompletionsAsAnthropic(
 	if !clientDisconnected {
 		for _, aEvt := range finalEvents {
 			sse, err := apicompat.ResponsesAnthropicEventToSSE(aEvt)
+			if code := OpenAIPolicyRejection(c); code != "" && aEvt.Type == "message_stop" {
+				sse, err = openAIPolicyEventToSSE(aEvt.Type, aEvt, code, "error.code")
+			}
 			if err != nil {
 				continue
 			}

@@ -308,17 +308,21 @@ func openAIWSPayloadTransientStatus(payload []byte) int {
 	}
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) string {
+func (s *OpenAIGatewayService) handleOpenAIWSTerminalTransientFailure(ctx context.Context, c *gin.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) string {
 	eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 	terminalEvent := normalizeOpenAIWSTerminalEvent(eventType)
+	reconcileOpenAISelectedTerminal(c, account, payload, terminalEvent)
 	if terminalEvent != "response.failed" {
 		return terminalEvent
 	}
-	s.handleOpenAIWSFailureAccountSideEffects(ctx, account, canonicalModel, headers, payload)
+	s.handleOpenAIWSFailureAccountSideEffects(ctx, c, account, canonicalModel, headers, payload)
 	return terminalEvent
 }
 
-func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) {
+func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx context.Context, c *gin.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) {
+	if account != nil && account.Platform == PlatformOpenAI && OpenAIPolicyRejection(c) != "" {
+		return
+	}
 	eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
 	if eventType != "error" {
 		return
@@ -335,27 +339,38 @@ func (s *OpenAIGatewayService) handleOpenAIWSErrorEventTransientFailure(ctx cont
 // handleOpenAIWSFailureAccountSideEffects applies both structured credential
 // failures and transient failures. Its return value lets stream callers avoid
 // applying the same transition twice for an error/response.failed pair.
-func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx context.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) bool {
+func (s *OpenAIGatewayService) handleOpenAIWSFailureAccountSideEffects(ctx context.Context, c *gin.Context, account *Account, canonicalModel string, headers http.Header, payload []byte) bool {
+	// A generic failed frame can follow a structured policy error. Consult
+	// the observed request outcome before applying any account-side effects.
+	if account != nil && account.Platform == PlatformOpenAI && OpenAIPolicyRejection(c) != "" {
+		return false
+	}
 	message := extractOpenAISSEErrorMessage(payload)
+	status := openAIWSFailureAccountSideEffectStatus(payload, message)
+	switch status {
+	case 0:
+		return false
+	case http.StatusUnauthorized, http.StatusTooManyRequests, http.StatusForbidden, 529:
+		s.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload, message, headers, canonicalModel)
+	default:
+		s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
+	}
+	return true
+}
+
+func openAIWSFailureAccountSideEffectStatus(payload []byte, message string) int {
 	status := openAIStreamFailureStatus(payload, message)
 	switch status {
 	case http.StatusUnauthorized, http.StatusTooManyRequests, 529:
-		s.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload, message, headers, canonicalModel)
-		return true
+		return status
 	case http.StatusForbidden:
-		if !openAIStream403AccountFailure(payload, message) {
-			return false
+		if openAIStream403AccountFailure(payload, message) {
+			return status
 		}
-		s.handleOpenAIStreamTerminalAccountSideEffects(nil, account, payload, message, headers, canonicalModel)
-		return true
+		return 0
+	default:
+		return openAIWSPayloadTransientStatus(payload)
 	}
-
-	status = openAIWSPayloadTransientStatus(payload)
-	if status == 0 {
-		return false
-	}
-	s.handleOpenAIAccountUpstreamError(ctx, account, status, headers, payload, canonicalModel)
-	return true
 }
 
 func (s *OpenAIGatewayService) handleOpenAIWSDialTransientFailure(ctx context.Context, account *Account, canonicalModel string, err error) {

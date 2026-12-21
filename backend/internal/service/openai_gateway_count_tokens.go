@@ -50,6 +50,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	account *Account,
 	body []byte,
 ) error {
+	ClearOpenAIPolicyRejection(c)
 	if account == nil {
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
@@ -103,7 +104,8 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 			writeOpenAIResponsesInputTokensFallback(c, account, prepared, resp.StatusCode, "upstream_unsupported")
 			return nil
 		}
-		if s.rateLimitService != nil {
+		markOpenAIPolicyRejection(c, account, respBody)
+		if s.rateLimitService != nil && OpenAIPolicyRejection(c) == "" {
 			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
 		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
@@ -117,6 +119,9 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 
 	inputTokens := gjson.GetBytes(respBody, "input_tokens")
 	if !inputTokens.Exists() {
+		if openAIHasStructuredFailure(respBody) {
+			markOpenAIPolicyRejection(c, account, respBody)
+		}
 		writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Upstream response missing input_tokens")
 		return fmt.Errorf("responses input_tokens: upstream response missing input_tokens")
 	}
@@ -204,10 +209,7 @@ func writeOpenAIResponsesInputTokensFallback(c *gin.Context, account *Account, p
 
 func writeOpenAIResponsesInputTokensError(c *gin.Context, status int, errType, message string) {
 	c.JSON(status, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 
@@ -259,6 +261,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	body []byte,
 	defaultMappedModel string,
 ) error {
+	ClearOpenAIPolicyRejection(c)
 	if account == nil {
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
@@ -349,7 +352,8 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 			return nil
 		}
 
-		if s.rateLimitService != nil {
+		markOpenAIPolicyRejection(c, account, respBody)
+		if s.rateLimitService != nil && OpenAIPolicyRejection(c) == "" {
 			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
 		}
 
@@ -384,6 +388,9 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	inputTokens := gjson.GetBytes(respBody, "input_tokens")
 	if !inputTokens.Exists() {
+		if openAIHasStructuredFailure(respBody) {
+			markOpenAIPolicyRejection(c, account, respBody)
+		}
 		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Upstream response missing input_tokens")
 		return fmt.Errorf("input_tokens response missing input_tokens field")
 	}
@@ -487,11 +494,8 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 
 func writeAnthropicCountTokensError(c *gin.Context, status int, errType, message string) {
 	c.JSON(status, gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"type":  "error",
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 

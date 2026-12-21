@@ -33,6 +33,7 @@ func (s *OpenAIGatewayService) ForwardAsAnthropic(
 	promptCacheKey string,
 	defaultMappedModel string,
 ) (*OpenAIForwardResult, error) {
+	ClearOpenAIPolicyRejection(c)
 	// 工具 Schema 清洗必须先于所有分流：下游每条路径（原生 Anthropic 直通、
 	// Chat Completions 转换、Responses 转换）都会把 tools 原样带给上游，而
 	// xAI / Moonshot 等严格校验方会因 input_schema 里的 required:null 或
@@ -660,6 +661,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 
 	if strings.TrimSpace(finalResponse.Status) == "failed" {
 		payload, _ := json.Marshal(gin.H{"type": "response.failed", "response": finalResponse})
+		markOpenAIPolicyRejection(c, account, payload)
 		if hit, code, msg := detectOpenAICyberPolicy(payload); hit {
 			MarkOpsCyberPolicy(c, CyberPolicyMark{
 				Code:           code,
@@ -710,7 +712,7 @@ func (s *OpenAIGatewayService) handleAnthropicBufferedStreamingResponse(
 		responseheaders.WriteFilteredHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
 	}
 	c.Header("Content-Type", "application/json; charset=utf-8")
-	c.JSON(http.StatusOK, anthropicResp)
+	c.JSON(http.StatusOK, openAIPolicyPayloadWithCode(anthropicResp, OpenAIPolicyRejection(c), "error.code"))
 
 	result := &OpenAIForwardResult{
 		RequestID:                     requestID,
@@ -947,7 +949,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			}
 			if !ok {
 				if frame, ok := parser.Finish(); ok {
-					payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+					payload := openAICompatPolicyPayload(c, account, frame)
 					payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 					outputSlots.Observe([]byte(payload))
 					var event apicompat.ResponsesStreamEvent
@@ -965,6 +967,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 							if response.Usage != nil {
 								usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 							}
+							reconcileOpenAISelectedTerminal(c, account, []byte(payload), event.Type)
 							outputSlots.fillTerminalOutput(event.Type, response)
 							return response, usage, acc, prior, nil
 						}
@@ -990,7 +993,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 			if !ok {
 				continue
 			}
-			payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+			payload := openAICompatPolicyPayload(c, account, frame)
 			payload = string(restoreCodexToolNamesFromContext(c, []byte(payload)))
 			outputSlots.Observe([]byte(payload))
 
@@ -1017,6 +1020,7 @@ func (s *OpenAIGatewayService) readOpenAICompatBufferedTerminal(
 				if response.Usage != nil {
 					usage = copyOpenAIUsageFromResponsesUsage(response.Usage)
 				}
+				reconcileOpenAISelectedTerminal(c, account, []byte(payload), event.Type)
 				outputSlots.fillTerminalOutput(event.Type, response)
 				return response, usage, acc, prior, nil
 			}
@@ -1166,6 +1170,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		isTerminalEvent := isOpenAICompatResponsesTerminalEvent(eventType) || isBareErrorEvent
 		if isTerminalEvent {
 			terminalEventType = eventType
+			reconcileOpenAISelectedTerminal(c, account, []byte(payload), eventType)
 			if event.Usage != nil {
 				usage = copyOpenAIUsageFromResponsesUsage(event.Usage)
 			}
@@ -1195,7 +1200,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 						if clientMsg == "" {
 							clientMsg = "Request blocked by upstream cyber-security policy"
 						}
-						if emit(buildAnthropicStreamErrorSSE("invalid_request_error", clientMsg), true) == nil {
+						if emit(buildAnthropicStreamErrorSSE("invalid_request_error", clientMsg, OpenAIPolicyRejection(c)), true) == nil {
 							c.Writer.Flush()
 						}
 						clientDisconnected = true
@@ -1232,7 +1237,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 					if !clientOutputStarted && held.Len() == 0 {
 						writeAnthropicError(c, errStatus, errType, errMsg)
 						clientOutputStarted = true
-					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg), true) == nil {
+					} else if emit(buildAnthropicStreamErrorSSE(errType, errMsg, OpenAIPolicyRejection(c)), true) == nil {
 						c.Writer.Flush()
 					}
 				}
@@ -1246,6 +1251,9 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		if !clientDisconnected {
 			for _, evt := range events {
 				sse, err := apicompat.ResponsesAnthropicEventToSSE(evt)
+				if code := OpenAIPolicyRejection(c); isTerminalEvent && evt.Type == "message_stop" && code != "" {
+					sse, err = openAIPolicyEventToSSE(evt.Type, evt, code, "error.code")
+				}
 				if err != nil {
 					logger.L().Warn("openai messages stream: failed to marshal event",
 						zap.Error(err),
@@ -1325,7 +1333,7 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 		return result, fmt.Errorf("stream usage incomplete: missing terminal event")
 	}
 	processFrame := func(frame openAICompatSSEFrame) bool {
-		payload := openAICompatPayloadWithEventType(frame.Data, frame.EventType)
+		payload := openAICompatPolicyPayload(c, account, frame)
 		return processDataLine(payload)
 	}
 
@@ -1506,17 +1514,14 @@ func (s *OpenAIGatewayService) handleAnthropicStreamingResponse(
 func writeAnthropicError(c *gin.Context, statusCode int, errType, message string) {
 	MarkResponseCommitted(c)
 	if c.Writer.Written() && strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message)); err == nil {
+		if _, err := fmt.Fprint(c.Writer, buildAnthropicStreamErrorSSE(errType, message, OpenAIPolicyRejection(c))); err == nil {
 			c.Writer.Flush()
 		}
 		return
 	}
 	c.JSON(statusCode, gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"type":  "error",
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 
@@ -1524,14 +1529,12 @@ func writeAnthropicError(c *gin.Context, statusCode int, errType, message string
 // streaming response can terminate with a visible error (e.g. upstream
 // cyber_policy) and programmatic clients stop retrying.
 // Marshal 失败的兜底仅保留固定提示。
-func buildAnthropicStreamErrorSSE(errType, message string) string {
-	payload, err := json.Marshal(gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
-	})
+func buildAnthropicStreamErrorSSE(errType, message string, code ...string) string {
+	errorObject := gin.H{"type": errType, "message": message}
+	if len(code) > 0 && code[0] != "" {
+		errorObject["code"] = code[0]
+	}
+	payload, err := json.Marshal(gin.H{"type": "error", "error": errorObject})
 	if err != nil {
 		return "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" + errType + "\",\"message\":\"upstream error\"}}\n\n"
 	}

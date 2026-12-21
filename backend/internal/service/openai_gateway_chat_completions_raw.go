@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -343,7 +344,6 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 		flushPending = false
 	}
-	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: flushToClient})
 	pendingLines := make([]string, 0, 8)
 	refusalDetector := newOpenAIChatSilentRefusalDetector(requestBodyLen)
 	var terminal openAIRawStreamTerminalState
@@ -380,12 +380,61 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		}
 	}
 
+	pendingSSEEventType := ""
+	contentFiltered := false
+	var partialPolicyEvent openAISSEPartialJSON
+	partialForwarded := 0
+	var policyDeadline time.Time
+	flushPartialPolicyEvent := func(eventType string) {
+		lines := partialPolicyEvent.take()
+		forwarded := partialForwarded
+		partialForwarded = 0
+		policyDeadline = time.Time{}
+		if len(lines) == 0 {
+			return
+		}
+		clientLines := append([]string(nil), lines...)
+		if payload := patchOpenAIClientPolicySSELines(account, clientLines); payload != nil {
+			contentFiltered = observeOpenAIChatPolicyOutcome(c, account, payload, eventType, contentFiltered)
+		}
+		// Prefixes of ordinary chunks are written immediately. A later error
+		// can be patched only if its already forwarded prefix is unchanged.
+		if slices.Equal(clientLines[:forwarded], lines[:forwarded]) {
+			lines = clientLines
+		}
+		for _, pending := range lines[forwarded:] {
+			writeLine(pending)
+			flushPending = true
+		}
+	}
+	// Preserve the original pre-read flush for unconfirmed error fragments.
+	// Observe the joined event even after its original prefix was sent. Only
+	// a fragment already carrying a policy signal may await a code rewrite.
+	scanner := s.newUpstreamSSEScanner(&flushBeforeUpstreamRead{r: resp.Body, flush: func() {
+		if partialForwarded < len(partialPolicyEvent.lines) &&
+			(!rawChatPartialHasPolicyCode(partialPolicyEvent.data) || !time.Now().Before(policyDeadline)) {
+			for _, pending := range partialPolicyEvent.lines[partialForwarded:] {
+				writeLine(pending)
+				flushPending = true
+			}
+			partialForwarded = len(partialPolicyEvent.lines)
+		}
+		flushToClient()
+	}})
 	for scanner.Scan() {
 		line := scanner.Text()
 		refusalDetector.ObserveSSELine(line)
+		if eventName, ok := extractOpenAISSEEventLine(line); ok {
+			flushPartialPolicyEvent(pendingSSEEventType)
+			pendingSSEEventType = eventName
+		} else if strings.TrimSpace(line) == "" {
+			flushPartialPolicyEvent(pendingSSEEventType)
+			pendingSSEEventType = ""
+		}
 		if payload, ok := extractOpenAISSEDataLine(line); ok {
 			trimmedPayload := strings.TrimSpace(payload)
 			terminal.ObserveDataLine(trimmedPayload)
+			contentFiltered = observeOpenAIChatPolicyOutcome(c, account, []byte(trimmedPayload), pendingSSEEventType, contentFiltered)
 			if trimmedPayload != "[DONE]" {
 				observer.ObserveOpenAI([]byte(payload), strings.TrimSpace(gjson.Get(payload, "type").String()))
 				usageOnlyChunk := isOpenAIChatUsageOnlyStreamChunk(payload)
@@ -402,10 +451,39 @@ func (s *OpenAIGatewayService) streamRawChatCompletions(
 		line = stripEmptyChatToolCallIdentityFromSSELine(line)
 
 		line = s.replaceModelInSSELine(line, upstreamModel, originalModel)
+		if account != nil && account.Platform == PlatformOpenAI {
+			if accepted, complete := partialPolicyEvent.appendLine(line); accepted {
+				if complete {
+					flushPartialPolicyEvent(pendingSSEEventType)
+					continue
+				}
+				if partialForwarded < len(partialPolicyEvent.lines)-1 || rawChatPartialMayNeedPolicyRewrite(partialPolicyEvent.data) {
+					continue
+				}
+				partialForwarded++
+				writeLine(line)
+				flushPending = true
+				continue
+			}
+			flushPartialPolicyEvent(pendingSSEEventType)
+			if partialPolicyEvent.start(line) {
+				policyDeadline = time.Now().Add(s.openAISSEPolicyContinuationTimeout())
+				if rawChatPartialMayNeedPolicyRewrite(partialPolicyEvent.data) {
+					continue
+				}
+				partialForwarded = 1
+			}
+			if _, isData := extractOpenAISSEDataLine(line); isData && OpenAIPolicyRejection(c) != "" {
+				lines := []string{line}
+				patchOpenAIClientPolicySSELines(account, lines)
+				line = lines[0]
+			}
+		}
 		writeLine(line)
 		// 不逐行 flush：scanner 下次向上游读取前统一 flush（见 flushBeforeUpstreamRead）。
 		flushPending = true
 	}
+	flushPartialPolicyEvent(pendingSSEEventType)
 	flushToClient()
 
 	resultWithUsage := func() *OpenAIForwardResult {
@@ -530,6 +608,30 @@ func extractCCStreamUsage(payload string) *OpenAIUsage {
 }
 
 // bufferRawChatCompletions 透传上游 CC 非流式 JSON 响应。
+// Only an identified error may need a client-side code rewrite. Ordinary
+// multiline Chat Completions chunks are observed without withholding their
+// physical lines or any interleaved SSE comments from the client.
+func rawChatPartialMayNeedPolicyRewrite(data string) bool {
+	for _, path := range []string{"error", "response.error"} {
+		errorObject := gjson.Get(data, path)
+		if errorObject.IsObject() && isGenericOpenAIErrorCode(errorObject.Get("code").String()) {
+			return true
+		}
+	}
+	return false
+}
+
+// Partial JSON is inspected here only to decide whether to hold its bytes;
+// policy decisions still require a complete, valid provider payload.
+func rawChatPartialHasPolicyCode(data string) bool {
+	for _, path := range []string{"response.error.code", "error.code", "code"} {
+		if recognizedOpenAIPolicyCode(gjson.Get(data, path).String()) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	c *gin.Context,
 	resp *http.Response,
@@ -550,6 +652,7 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 		}
 		return nil, fmt.Errorf("read upstream body: %w", err)
 	}
+	observeOpenAIChatPolicyOutcome(c, account, respBody, "", false)
 	observer := upstreamResponseModelObserverFromContext(c)
 	if observer == nil {
 		observer = beginUpstreamResponseModelObservation(c)
@@ -576,8 +679,9 @@ func (s *OpenAIGatewayService) bufferRawChatCompletions(
 	} else {
 		c.Writer.Header().Set("Content-Type", "application/json")
 	}
+	clientBody, _ := patchOpenAIClientPolicyPayload(respBody, openAIPolicyRejectionCode(account, respBody))
 	c.Writer.WriteHeader(http.StatusOK)
-	_, _ = c.Writer.Write(respBody)
+	_, _ = c.Writer.Write(clientBody)
 
 	return &OpenAIForwardResult{
 		RequestID:                     requestID,

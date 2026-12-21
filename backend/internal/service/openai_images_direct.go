@@ -189,6 +189,7 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 	}
 	root := gjson.ParseBytes(body)
 	if upstreamErr := openAIImagesUpstreamErrorFromGJSON(root.Get("error"), ""); upstreamErr != nil {
+		upstreamErr.policyCode = OpenAIPolicyCodeFromPayload(body)
 		return nil, upstreamErr
 	}
 	var results []openAIResponsesImageResult
@@ -210,7 +211,9 @@ func parseCodexDirectImagesResponse(body []byte) ([]openAIResponsesImageResult, 
 		})
 	}
 	if len(results) == 0 {
-		return nil, &OpenAIImagesUpstreamError{StatusCode: 502, ErrorType: "upstream_error", Message: "Images API returned no image output"}
+		err := &OpenAIImagesUpstreamError{StatusCode: 502, ErrorType: "upstream_error", Message: "Images API returned no image output"}
+		err.policyCode = observeOpenAIImagesPolicyCode("", body, "")
+		return nil, err
 	}
 	reconcileOpenAIResponsesImageResultSizes(results, nil)
 	return results, nil

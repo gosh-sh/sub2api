@@ -29,6 +29,7 @@ const (
 // *OpenAIForwardResult（WebSearchCalls=1，供按次计费）；上游错误被原样透传
 // 给客户端时返回 (nil, nil)，不产生计费。
 func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Context, account *Account, body []byte) (*OpenAIForwardResult, error) {
+	ClearOpenAIPolicyRejection(c)
 	if s == nil || c == nil || account == nil {
 		return nil, fmt.Errorf("service, context, and account are required")
 	}
@@ -93,6 +94,7 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
+		markOpenAIPolicyRejection(c, account, respBody)
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) ||
 			isOpenAIAlphaSearchEndpointUnsupported(account, resp.StatusCode) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
@@ -133,6 +135,9 @@ func (s *OpenAIGatewayService) ForwardAlphaSearch(ctx context.Context, c *gin.Co
 	if !account.IsShadow() {
 		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
 	}
+	if openAIHasStructuredFailure(respBody) {
+		markOpenAIPolicyRejection(c, account, respBody)
+	}
 	s.WriteAlphaSearchResponse(c, resp.StatusCode, resp.Header, respBody)
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
 		// 非 2xx（错误/重定向）已原样透传给客户端：不是一次成功的搜索，不计费。
@@ -155,7 +160,11 @@ func (s *OpenAIGatewayService) WriteAlphaSearchResponse(c *gin.Context, status i
 	if contentType == "" {
 		contentType = "application/json"
 	}
-	c.Data(status, contentType, body)
+	clientBody := body
+	if code := OpenAIPolicyRejection(c); code != "" && code == OpenAIPolicyCodeFromPayload(body) {
+		clientBody, _ = patchOpenAIClientPolicyPayload(body, code)
+	}
+	c.Data(status, contentType, clientBody)
 }
 
 func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
@@ -196,6 +205,7 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 
 	if resp.StatusCode >= http.StatusBadRequest {
 		upstreamMessage := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
+		markOpenAIPolicyRejection(c, account, respBody)
 		if s.shouldFailoverOpenAIUpstreamResponse(account, resp.StatusCode, upstreamMessage, respBody) {
 			resp.Body = io.NopCloser(bytes.NewReader(respBody))
 			// 仍按 alpha/search 工具请求处理：PAT 的工具链路失败不能直接永久置错。
@@ -215,19 +225,14 @@ func (s *OpenAIGatewayService) forwardAlphaSearchViaResponsesWebSearch(
 	}
 
 	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		writeOpenAIPassthroughResponseHeaders(c.Writer.Header(), resp.Header, s.responseHeaderFilter)
-		contentType := resp.Header.Get("Content-Type")
-		if contentType == "" {
-			contentType = "application/json"
-		}
-		c.Data(resp.StatusCode, contentType, respBody)
+		s.WriteAlphaSearchResponse(c, resp.StatusCode, resp.Header, respBody)
 		return nil, nil
 	}
 
 	if !account.IsShadow() {
 		s.UpdateCodexUsageSnapshotFromHeaders(ctx, account.ID, resp.Header)
 	}
-	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(respBody)
+	alphaRespBody, err := openAIAlphaSearchResponseFromResponsesSSE(c, account, respBody)
 	if err != nil {
 		return nil, err
 	}
@@ -589,8 +594,8 @@ func shouldApplyOpenAIAlphaSearchAccountErrorSideEffects(statusCode int, upstrea
 	}
 }
 
-func openAIAlphaSearchResponseFromResponsesSSE(body []byte) ([]byte, error) {
-	output, results, err := parseOpenAIResponsesSSEForAlphaSearch(body)
+func openAIAlphaSearchResponseFromResponsesSSE(c *gin.Context, account *Account, body []byte) ([]byte, error) {
+	output, results, err := parseOpenAIResponsesSSEForAlphaSearch(c, account, body)
 	if err != nil {
 		return nil, err
 	}
@@ -603,7 +608,7 @@ func openAIAlphaSearchResponseFromResponsesSSE(body []byte) ([]byte, error) {
 	return json.Marshal(resp)
 }
 
-func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
+func parseOpenAIResponsesSSEForAlphaSearch(c *gin.Context, account *Account, body []byte) (string, []any, error) {
 	text := strings.ReplaceAll(string(body), "\r\n", "\n")
 	var output strings.Builder
 	var completedResponse any
@@ -611,7 +616,7 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 	seenURLs := make(map[string]struct{})
 
 	for _, block := range strings.Split(text, "\n\n") {
-		data := openAIAlphaSearchSSEData(block)
+		data, eventName := openAIAlphaSearchSSEData(block)
 		if data == "" || data == "[DONE]" {
 			continue
 		}
@@ -619,17 +624,37 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 		if err := json.Unmarshal([]byte(data), &event); err != nil {
 			continue
 		}
-		switch event["type"] {
+		eventType, _ := event["type"].(string)
+		if eventName == "error" || eventName == "response.failed" || eventName == "response.incomplete" {
+			observeOpenAIPolicyEvent(c, account, []byte(data), eventName)
+		}
+		switch eventType {
 		case "error", "response.failed", "response.incomplete":
-			return "", nil, fmt.Errorf("alpha search responses stream ended with %s", event["type"])
+			if eventType == "error" {
+				observeOpenAIPolicyEvent(c, account, []byte(data), eventType)
+			} else {
+				reconcileOpenAISelectedTerminal(c, account, []byte(data), eventType)
+			}
+			return "", nil, fmt.Errorf("alpha search responses stream ended with %s", eventType)
+		case "response.cancelled", "response.canceled":
+			reconcileOpenAISelectedTerminal(c, account, []byte(data), eventType)
 		case "response.completed":
 			response, ok := event["response"].(map[string]any)
 			if !ok || response == nil {
 				return "", nil, fmt.Errorf("alpha search responses completion is missing its response")
 			}
 			if status, present := response["status"]; present && status != "completed" {
+				failureType := "response.failed"
+				if status == "incomplete" {
+					failureType = "response.incomplete"
+				}
+				if status == "cancelled" || status == "canceled" {
+					failureType = "response.cancelled"
+				}
+				reconcileOpenAISelectedTerminal(c, account, []byte(data), failureType)
 				return "", nil, fmt.Errorf("alpha search responses completion has a non-success status")
 			}
+			ClearOpenAIPolicyRejection(c)
 			completedResponse = response
 		}
 		if delta, _ := event["delta"].(string); delta != "" && event["type"] == "response.output_text.delta" {
@@ -642,6 +667,7 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 	if completedResponse == nil {
 		return "", nil, fmt.Errorf("alpha search responses stream ended before completion")
 	}
+	ClearOpenAIPolicyRejection(c)
 
 	out := output.String()
 	if strings.TrimSpace(out) == "" && completedResponse != nil {
@@ -651,16 +677,20 @@ func parseOpenAIResponsesSSEForAlphaSearch(body []byte) (string, []any, error) {
 	return out, results, nil
 }
 
-func openAIAlphaSearchSSEData(block string) string {
+func openAIAlphaSearchSSEData(block string) (string, string) {
 	var lines []string
+	var eventName string
 	for _, line := range strings.Split(block, "\n") {
 		line = strings.TrimRight(line, "\r")
+		if name, ok := extractOpenAISSEEventLine(line); ok {
+			eventName = name
+		}
 		if !strings.HasPrefix(line, "data:") {
 			continue
 		}
 		lines = append(lines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
 	}
-	return strings.TrimSpace(strings.Join(lines, "\n"))
+	return strings.TrimSpace(strings.Join(lines, "\n")), eventName
 }
 
 func extractOpenAIResponsesCompletedText(response any) string {

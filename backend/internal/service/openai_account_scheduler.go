@@ -2647,6 +2647,12 @@ func (s *OpenAIGatewayService) ReportOpenAIAccountScheduleResult(account *Accoun
 	if account == nil {
 		return false
 	}
+	if account.Platform == PlatformOpenAI && len(observedErr) > 0 {
+		var failure *UpstreamFailoverError
+		if errors.As(observedErr[0], &failure) && (failure.OpenAIPolicyCode != "" || openAIPolicyRejectionCode(account, failure.ResponseBody) != "") {
+			return false
+		}
+	}
 	accountID := account.ID
 	healthTripped := false
 	if s != nil && s.rateLimitService != nil {

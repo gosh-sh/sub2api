@@ -82,13 +82,13 @@ func TestImageStreamTransportLimitEmitsErrorAndPreservesUsage(t *testing.T) {
 					var count int
 					var err error
 					if route == "responses" {
-						usage, count, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+						usage, count, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2", &Account{Platform: PlatformOpenAI})
 					} else {
 						var direct *OpenAIImagesRequest
 						if route == "direct" {
 							direct = &OpenAIImagesRequest{Model: "gpt-image-2", ResponseFormat: "b64_json"}
 						}
-						usage, count, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), direct)
+						usage, count, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), direct, &Account{Platform: PlatformOpenAI})
 					}
 					require.ErrorIs(t, err, errSSETransportLimit)
 					require.True(t, body.closed.Load(), "transport-limit failures must release the upstream body")
@@ -125,7 +125,7 @@ func TestImageStreamPassthroughPreservesRawFrames(t *testing.T) {
 				body := &imageLimitTestBody{Reader: strings.NewReader(wire)}
 				resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: body}
 				svc := &OpenAIGatewayService{cfg: cfg}
-				usage, count, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), nil)
+				usage, count, _, _, err := svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), nil, &Account{Platform: PlatformOpenAI})
 				require.NoError(t, err)
 				require.Equal(t, wire, rec.Body.String(), "passthrough must retain CRLF, comments, unknown fields and unterminated EOF bytes")
 				require.Equal(t, OpenAIUsage{InputTokens: 11, OutputTokens: 7}, usage)
@@ -153,9 +153,9 @@ func TestImageStreamTransportLimitSkipsDisconnectedClient(t *testing.T) {
 				svc := &OpenAIGatewayService{cfg: cfg}
 				var err error
 				if oauth {
-					_, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+					_, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2", &Account{Platform: PlatformOpenAI})
 				} else {
-					_, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), nil)
+					_, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), nil, &Account{Platform: PlatformOpenAI})
 				}
 				require.ErrorIs(t, err, errSSETransportLimit)
 				require.True(t, body.closed.Load())
@@ -189,13 +189,13 @@ func TestImageStreamTransportLimitDoesNotRetryFailedClientWriter(t *testing.T) {
 				var usage OpenAIUsage
 				var err error
 				if route == "responses" {
-					usage, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+					usage, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2", &Account{Platform: PlatformOpenAI})
 				} else {
 					var direct *OpenAIImagesRequest
 					if route == "direct" {
 						direct = &OpenAIImagesRequest{Model: "gpt-image-2"}
 					}
-					usage, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), direct)
+					usage, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), direct, &Account{Platform: PlatformOpenAI})
 				}
 				require.ErrorIs(t, err, errSSETransportLimit)
 				require.True(t, body.closed.Load())
