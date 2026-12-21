@@ -2390,7 +2390,7 @@ func (s *OpenAIGatewayService) handleStreamingResponsePassthrough(
 
 	for documentScanner.Scan() {
 		line := documentScanner.Text()
-		acceptIncomplete := !sawFailedEvent && !suppressCurrentEvent && !(codexFailureTerminal && sawBareError && !sawResponseFailed)
+		acceptIncomplete := !sawFailedEvent && !suppressCurrentEvent && (!codexFailureTerminal || !sawBareError || sawResponseFailed)
 		documentScanner.observe(c, account, openAIStreamClientOutputStarted(c, clientOutputStarted), acceptIncomplete, false)
 		if eventType, ok := extractOpenAISSEEventLine(line); ok {
 			pendingSSEEventType = eventType

@@ -386,17 +386,18 @@ func buildOpenAIWSHTTPBridgeErrorEvent(statusCode int, message string, code ...s
 	if message == "" {
 		message = "upstream request failed"
 	}
+	errorBody := map[string]any{
+		"type":    "upstream_error",
+		"message": message,
+	}
+	if len(code) > 0 && code[0] != "" {
+		errorBody["code"] = code[0]
+	}
 	event := map[string]any{
 		"type":            "error",
 		"sequence_number": 0,
 		"status":          statusCode,
-		"error": map[string]any{
-			"type":    "upstream_error",
-			"message": message,
-		},
-	}
-	if len(code) > 0 && code[0] != "" {
-		event["error"].(map[string]any)["code"] = code[0]
+		"error":           errorBody,
 	}
 	body, err := json.Marshal(event)
 	if err != nil {

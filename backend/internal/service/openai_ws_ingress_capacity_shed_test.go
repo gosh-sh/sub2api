@@ -372,7 +372,7 @@ func TestOpenAIPolicyRejectionCtxPoolPairedFailureKeepsAccountNeutral(t *testing
 					serverDone <- err
 					return
 				}
-				defer conn.CloseNow()
+				defer func() { _ = conn.CloseNow() }()
 				readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 				_, first, err := conn.Read(readCtx)
 				cancel()
@@ -392,7 +392,7 @@ func TestOpenAIPolicyRejectionCtxPoolPairedFailureKeepsAccountNeutral(t *testing
 			defer cancel()
 			client, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 			require.NoError(t, err)
-			defer client.CloseNow()
+			defer func() { _ = client.CloseNow() }()
 			require.NoError(t, client.Write(dialCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`)))
 			_, bare, err := client.Read(dialCtx)
 			require.NoError(t, err)

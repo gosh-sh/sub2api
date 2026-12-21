@@ -1,3 +1,5 @@
+//go:build unit
+
 package service
 
 import (
@@ -1755,4 +1757,78 @@ func TestOpenAIPolicyRejectionWSBridgeLookaheadDoesNotTimeoutCompleteOrdinaryFra
 	require.Equal(t, 2, result.Usage.OutputTokens)
 	require.Len(t, writes, 2)
 	require.Empty(t, OpenAIPolicyRejection(c))
+}
+
+func TestOpenAIPolicyRejectionPassthroughDefersGenericFailureCooldownUntilOutcome(t *testing.T) {
+	for _, tc := range []struct {
+		name, terminal, wantMarker string
+		wantCooldowns              int
+	}{
+		{"paired policy", `{"type":"response.failed","response":{"id":"resp_policy","status":"failed","error":{"code":"invalid_prompt","message":"Blocked"}}}`, "invalid_prompt", 0},
+		{"paired ordinary", `{"type":"response.failed","response":{"id":"resp_failed","status":"failed","error":{"code":"server_error","message":"Generation failed"}}}`, "", 1},
+		{"separate policy", `{"type":"response.incomplete","response":{"id":"resp_policy","status":"incomplete","incomplete_details":{"reason":"content_filter"}}}`, "", 1},
+		{"bare error EOF", "", "", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			controlCtx, cancelControl := context.WithCancelCause(context.Background())
+			defer cancelControl(context.Canceled)
+			upstream := newStagedPassthroughConn()
+			account := passthroughLifecycleAccount()
+			ruleAccount := newTempUnschedScopeAccount("", map[string]any{"error_code": float64(http.StatusInternalServerError), "keywords": []any{"Generation failed"}})
+			account.Credentials["temp_unschedulable_enabled"] = true
+			account.Credentials["temp_unschedulable_rules"] = ruleAccount.Credentials["temp_unschedulable_rules"]
+			repo := &tempUnschedScopeRepoStub{}
+			svc := newPassthroughLifecycleService(passthroughLifecycleConfig(), upstream)
+			svc.rateLimitService = NewRateLimitService(repo, nil, svc.cfg, nil, nil)
+			seen := make(chan string, 2)
+			server, serverErr := startPassthroughLifecycleServerWithHooks(t, controlCtx, svc, account, func(c *gin.Context) *OpenAIWSIngressHooks {
+				return &OpenAIWSIngressHooks{AfterTurn: func(_ int, result *OpenAIForwardResult, _ error) {
+					if result != nil {
+						seen <- OpenAIPolicyRejection(c)
+					}
+				}}
+			})
+			defer server.Close()
+			client := dialPassthroughLifecycleClient(t, server)
+			defer func() { _ = client.CloseNow() }()
+			requirePassthroughUpstreamWrite(t, upstream, time.Second)
+			upstream.Send(`{"type":"error","error":{"code":"server_error","message":"Generation failed"}}`)
+			bare, err := readPassthroughLifecycleFrame(t, client, time.Second)
+			require.NoError(t, err)
+			require.Equal(t, "server_error", gjson.GetBytes(bare, "error.code").String())
+			if tc.terminal != "" {
+				upstream.Send(tc.terminal)
+				terminal, err := readPassthroughLifecycleFrame(t, client, time.Second)
+				require.NoError(t, err)
+				require.Equal(t, gjson.Get(tc.terminal, "type").String(), gjson.GetBytes(terminal, "type").String())
+			} else {
+				upstream.Fail(errors.New("upstream disconnected"))
+			}
+			select {
+			case code := <-seen:
+				require.Equal(t, tc.wantMarker, code)
+			case <-time.After(time.Second):
+				t.Fatal("turn outcome was not reported")
+			}
+			if tc.name == "separate policy" {
+				select {
+				case code := <-seen:
+					require.Equal(t, "content_filter", code)
+				case <-time.After(time.Second):
+					t.Fatal("second turn outcome was not reported")
+				}
+			}
+			_ = client.CloseNow()
+			select {
+			case <-serverErr:
+			case <-time.After(3 * time.Second):
+				t.Fatal("relay did not exit")
+			}
+			require.Len(t, repo.modelRateLimitCalls, tc.wantCooldowns)
+			if tc.wantCooldowns != 0 {
+				require.Equal(t, "gpt-5.1", repo.modelRateLimitCalls[0].scope)
+			}
+			require.Zero(t, repo.tempCalls)
+		})
+	}
 }

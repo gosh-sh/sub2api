@@ -86,7 +86,7 @@ func TestOpenAIPolicyRejectionWSExhaustionKeepsCloseStatusAndAddsCode(t *testing
 			t.Error(err)
 			return
 		}
-		defer conn.CloseNow()
+		defer func() { _ = conn.CloseNow() }()
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		c.Request = r
 		failure := &service.UpstreamFailoverError{StatusCode: http.StatusBadGateway, ResponseBody: []byte(`{"error":{"code":"bio_policy"}}`)}
@@ -98,7 +98,7 @@ func TestOpenAIPolicyRejectionWSExhaustionKeepsCloseStatusAndAddsCode(t *testing
 	defer cancel()
 	client, _, err := coderws.Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
 	require.NoError(t, err)
-	defer client.CloseNow()
+	defer func() { _ = client.CloseNow() }()
 	_, payload, err := client.Read(ctx)
 	require.NoError(t, err)
 	require.Equal(t, "bio_policy", gjson.GetBytes(payload, "error.code").String())
