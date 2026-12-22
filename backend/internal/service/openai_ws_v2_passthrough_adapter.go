@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 
 	"github.com/Wei-Shaw/sub2api/internal/pkg/logger"
 	"github.com/Wei-Shaw/sub2api/internal/pkg/openai"
+	"github.com/Wei-Shaw/sub2api/internal/pkg/requestmodel"
 	openaiwsv2 "github.com/Wei-Shaw/sub2api/internal/service/openai_ws_v2"
 	coderws "github.com/coder/websocket"
 	"github.com/gin-gonic/gin"
@@ -29,6 +31,10 @@ type openAIWSClientFrameConn struct {
 	// model identifier they supplied for the current turn.
 	restoreResponseModel func([]byte) []byte
 	restoreToolNames     func([]byte) []byte
+	// Upstream reports its own catalog ETag; clients compare it with the ETag
+	// of the manifest the gateway served them.
+	rewriteModelsETag       func([]byte) []byte
+	rewritePolicyFailedCode func([]byte) []byte
 }
 
 // openAIWSPolicyEnforcingFrameConn wraps a client-side FrameConn and runs
@@ -644,11 +650,23 @@ func (c *openAIWSClientFrameConn) WriteFrame(ctx context.Context, msgType coderw
 		if normalized, changed := normalizeCompletedImageGenerationStatus(payload); changed {
 			payload = normalized
 		}
+		if stripped, ok := stripOpenAISafetyReviewDetailsForClient(payload); ok {
+			payload = stripped
+		}
 		if c.restoreResponseModel != nil {
 			payload = c.restoreResponseModel(payload)
 		}
 		if c.restoreToolNames != nil {
 			payload = c.restoreToolNames(payload)
+		}
+		if c.rewriteModelsETag != nil {
+			payload = c.rewriteModelsETag(payload)
+		}
+		if rewritten, changed := sanitizeOpenAICapacityShedErrorCodeForClient(payload); changed {
+			payload = rewritten
+		}
+		if c.rewritePolicyFailedCode != nil {
+			payload = c.rewritePolicyFailedCode(payload)
 		}
 	}
 	return c.conn.Write(ctx, msgType, payload)
@@ -744,6 +762,11 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 	capturedSessionModel := openAIWSPassthroughPolicyModelForFrame(account, firstClientMessage)
 	if capturedSessionModel != "" && capturedSessionModel != strings.TrimSpace(gjson.GetBytes(firstClientMessage, "model").String()) {
 		firstClientMessage = s.ReplaceModelInBody(firstClientMessage, capturedSessionModel)
+	}
+	if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(firstClientMessage, firstNonEmpty(capturedSessionModel, initialRequestModel), hooks); policyErr != nil {
+		return NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
+	} else {
+		firstClientMessage = next
 	}
 	firstMessageResponsesLite := isOpenAIResponsesLiteWebSocketPayload(firstClientMessage)
 	if normalized, compatibilityChanged, normalizeErr := normalizeOpenAIResponsesWebSocketCompatibilityBodyWithConfig(s.cfg, firstClientMessage, account, firstMessageResponsesLite); normalizeErr != nil {
@@ -879,6 +902,7 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		upstreamConn, statusCode, handshakeHeaders, err = dialer.Dial(dialCtx, wsURL, headers, proxyURL)
 		cancelDial()
 		if err == nil {
+			recordOpenAIWSUpstreamMessageLimit(account.ID, handshakeHeaders)
 			break
 		}
 		var handshakeErr *openAIWSHandshakeError
@@ -969,6 +993,14 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		restoreToolNames: func(payload []byte) []byte {
 			return restoreCodexToolNamesFromContext(c, payload)
 		},
+		rewriteModelsETag: func(payload []byte) []byte {
+			return rewriteCodexResponseMetadataModelsETag(getOpenAIGroupIDFromContext(c), payload)
+		},
+		rewritePolicyFailedCode: func(payload []byte) []byte {
+			eventType, _, _ := parseOpenAIWSEventEnvelope(payload)
+			patched, _ := policyClientFrameCode(c, account, payload, eventType)
+			return patched
+		},
 	}
 	policyClientConn := &openAIWSPolicyEnforcingFrameConn{
 		inner: clientFrameConn,
@@ -979,6 +1011,12 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		filter: func(msgType coderws.MessageType, payload []byte) (out []byte, blocked *OpenAIFastBlockedError, filterErr error) {
 			if msgType != coderws.MessageText && msgType != coderws.MessageBinary {
 				return payload, nil, nil
+			}
+			// passthrough 原样转发 session.update 等所有客户端事件；任何帧内的重复
+			// 字段都会让网关（gjson 取首个、sjson 只改首个）与上游读到不同的值
+			// （GHSA-p3r4-jcm3-2hph），在读取任何字段之前拒绝。
+			if field, conflict := requestmodel.ConflictingField("application/json", payload); conflict {
+				return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, fmt.Sprintf("websocket request payload declares field %.64q more than once", field), nil)
 			}
 			eventType := strings.TrimSpace(gjson.GetBytes(payload, "type").String())
 			isResponseCreate := eventType == "response.create"
@@ -1095,6 +1133,13 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 			if isResponseCreate && model != "" && model != strings.TrimSpace(gjson.GetBytes(payload, "model").String()) {
 				payload = s.ReplaceModelInBody(payload, model)
 			}
+			if isResponseCreate {
+				if next, policyErr := enforceOpenAIWSGPT63PersistentCeiling(payload, model, hooks); policyErr != nil {
+					return payload, nil, NewOpenAIWSClientCloseError(coderws.StatusPolicyViolation, policyErr.Error(), policyErr)
+				} else {
+					payload = next
+				}
+			}
 			out, blocked, policyErr := s.applyOpenAIFastPolicyToWSResponseCreate(ctx, account, model, payload)
 			// 多轮 passthrough usage：仅在成功（non-block / non-err）
 			// 的 response.create 帧上更新 usageMeta，使用
@@ -1167,6 +1212,18 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 		firstTurnStartedAt = hooks.InitialTurnStartedAt
 	}
 	failureAccountSideEffectsApplied := false
+	var pendingBareFailure []byte
+	var pendingBareFailureModel string
+	settleBareFailure := func(policyCode string) {
+		if pendingBareFailure == nil {
+			return
+		}
+		if policyCode == "" && !failureAccountSideEffectsApplied {
+			failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, nil, account, pendingBareFailureModel, handshakeHeaders, pendingBareFailure)
+		}
+		pendingBareFailure = nil
+		pendingBareFailureModel = ""
+	}
 	relayResult, relayExit := openaiwsv2.RunEntry(openaiwsv2.EntryInput{
 		Ctx:                ctx,
 		ClientConn:         policyClientConn,
@@ -1199,6 +1256,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				)
 			},
 			OnTurnComplete: func(turn openaiwsv2.RelayTurnResult) {
+				if turn.TerminalEventType == "error" {
+					settleBareFailure(turn.PolicyCode)
+				}
 				turnNo := int(completedTurns.Add(1))
 				if hooks != nil && hooks.TurnStarted != nil && !turn.StartedAt.IsZero() {
 					hooks.TurnStarted(turnNo, turn.StartedAt)
@@ -1244,8 +1304,35 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					turnResult.Usage.CacheReadInputTokens,
 				)
 				if hooks != nil && hooks.AfterTurn != nil {
+					// A deferred bare error can settle after the next frame has been
+					// classified. Report its own policy code, then restore the code
+					// for the frame being written or the current relay error.
+					if currentCode := OpenAIPolicyRejection(c); currentCode != turn.PolicyCode {
+						c.Set(openAIPolicyRejectionKey, turn.PolicyCode)
+						defer c.Set(openAIPolicyRejectionKey, currentCode)
+					}
 					hooks.AfterTurn(turnNo, turnResult, nil)
 				}
+			},
+			ClassifyPolicyCode: func(eventType string, payload []byte, pendingBareErrorCode string, paired bool) string {
+				if !paired {
+					settleBareFailure(pendingBareErrorCode)
+					pendingBareErrorCode = ""
+				}
+				if OpenAIPolicyRejection(c) != pendingBareErrorCode {
+					c.Set(openAIPolicyRejectionKey, pendingBareErrorCode)
+				}
+				switch eventType {
+				case "error", "response.failed":
+					observeOpenAIPolicyEvent(c, account, payload, eventType)
+				case "response.incomplete", "response.cancelled", "response.canceled", "response.completed", "response.done":
+					reconcileOpenAISelectedTerminal(c, account, payload, eventType)
+				}
+				code := OpenAIPolicyRejection(c)
+				if paired && eventType == "response.failed" {
+					settleBareFailure(code)
+				}
+				return code
 			},
 			BeforeClientWrite: func(msgType coderws.MessageType, payload []byte) {
 				if msgType == coderws.MessageText && openAIWSPassthroughIsTerminalOutput(payload) {
@@ -1289,8 +1376,19 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				}
 				errCodeRaw, errTypeRaw, errMsgRaw := parseOpenAIWSErrorEventFields(payload)
 				isPreOutputRateLimit := eventType == "error" && !wroteDownstream && isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw)
-				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit {
-					failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, account, capturedSessionModel, handshakeHeaders, payload)
+				if (eventType == "error" || eventType == "response.failed") && !failureAccountSideEffectsApplied && !isPreOutputRateLimit && OpenAIPolicyRejection(c) == "" {
+					// A generic bare error can be followed by the authoritative
+					// policy failure. Keep the original first account transition
+					// until the relay resolves that pair or settles the bare error.
+					deferBareFailure := account.Platform == PlatformOpenAI && eventType == "error" && isGenericOpenAIErrorCode(errCodeRaw)
+					if deferBareFailure || pendingBareFailure != nil {
+						if pendingBareFailure == nil && openAIWSFailureAccountSideEffectStatus(payload, extractOpenAISSEErrorMessage(payload)) != 0 {
+							pendingBareFailure = append([]byte(nil), payload...)
+							pendingBareFailureModel = capturedSessionModel
+						}
+					} else {
+						failureAccountSideEffectsApplied = s.handleOpenAIWSFailureAccountSideEffects(ctx, c, account, capturedSessionModel, handshakeHeaders, payload)
+					}
 				}
 				if eventType != "error" {
 					return nil
@@ -1298,7 +1396,9 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 				if wroteDownstream || !isOpenAIWSRateLimitError(errCodeRaw, errTypeRaw, errMsgRaw) {
 					return nil
 				}
-				s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel)
+				if OpenAIPolicyRejection(c) == "" {
+					s.persistOpenAIWSRateLimitSignal(ctx, account, handshakeHeaders, payload, errCodeRaw, errTypeRaw, errMsgRaw, capturedSessionModel)
+				}
 				logOpenAIWSV2Passthrough(
 					"relay_rate_limit_failover account_id=%d err_code=%s err_type=%s err_message=%s",
 					account.ID,
@@ -1307,6 +1407,16 @@ func (s *OpenAIGatewayService) proxyResponsesWebSocketV2Passthrough(
 					truncateOpenAIWSLogValue(errMsgRaw, openAIWSLogValueMaxLen),
 				)
 				if completedTurns.Load() > 0 {
+					if code := OpenAIPolicyRejection(c); code != "" {
+						// This path previously exposed only a reconnect close reason.
+						// Send just the provider code through the normal client writer.
+						codeEvent, err := json.Marshal(gin.H{"type": "error", "error": gin.H{"code": code}})
+						if err == nil {
+							writeCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+							_ = clientFrameConn.WriteFrame(writeCtx, coderws.MessageText, codeEvent)
+							cancel()
+						}
+					}
 					return NewOpenAIWSClientCloseError(
 						coderws.StatusTryAgainLater,
 						"upstream rate limit exceeded; please reconnect",

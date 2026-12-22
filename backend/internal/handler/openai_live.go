@@ -113,8 +113,19 @@ func (h *OpenAIGatewayHandler) Live(c *gin.Context) {
 	defer userRelease()
 
 	identity := liveCallIdentity(c, apiKey, subject.UserID, subscription)
-	created, err := h.gatewayService.CreateLiveCall(c.Request.Context(), request, identity, subject.Concurrency)
+	liveCtx := service.WithAccountModerationHook(c.Request.Context(), func(accountID int64) error {
+		if d := checkSelectedAccountModeration(c, accountID); d != nil && !d.AllowNextStage {
+			return &accountModerationBlockedError{decision: d}
+		}
+		return nil
+	})
+	created, err := h.gatewayService.CreateLiveCall(liveCtx, request, identity, subject.Concurrency)
 	if err != nil {
+		var modBlocked *accountModerationBlockedError
+		if errors.As(err, &modBlocked) && modBlocked.decision != nil {
+			h.openAISecurityAuditError(c, modBlocked.decision)
+			return
+		}
 		h.writeLiveCreateError(c, err)
 		return
 	}
@@ -190,9 +201,15 @@ func (h *OpenAIGatewayHandler) writeLiveCreateError(c *gin.Context, err error) {
 			return
 		}
 		var upstreamErr *service.UpstreamFailoverError
-		if errors.As(err, &upstreamErr) && upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 {
-			h.errorResponse(c, upstreamErr.StatusCode, "invalid_request_error", "Live upstream rejected the request")
-			return
+		if errors.As(err, &upstreamErr) {
+			if upstreamErr.OpenAIPolicyCode == "" {
+				upstreamErr.OpenAIPolicyCode = service.OpenAIPolicyCodeFromPayload(upstreamErr.ResponseBody)
+			}
+			service.SetOpenAIPolicyFailoverCode(c, upstreamErr)
+			if upstreamErr.StatusCode >= 400 && upstreamErr.StatusCode < 500 {
+				h.errorResponse(c, upstreamErr.StatusCode, "invalid_request_error", "Live upstream rejected the request")
+				return
+			}
 		}
 		h.errorResponse(c, http.StatusBadGateway, "api_error", "Live upstream request failed")
 	}

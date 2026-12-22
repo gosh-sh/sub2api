@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -197,7 +198,7 @@ func TestProxyResponsesWebSocketFromClient_MarksCyberPolicyBeforeEarlyReturn(t *
 		wantOutput    int
 	}{
 		{
-			name:          "error_before_rate_limit_failover",
+			name:          "policy_error_with_rate_limit_type",
 			upstreamEvent: []byte(`{"type":"error","error":{"type":"rate_limit_error","code":"cyber_policy","message":"rate limit exceeded by cyber policy"},"usage":{"input_tokens":5,"output_tokens":1}}`),
 			wantFailover:  true,
 			wantInput:     5,
@@ -285,7 +286,9 @@ func TestProxyResponsesWebSocketFromClient_MarksCyberPolicyBeforeEarlyReturn(t *
 				_, message, readErr := clientConn.Read(readCtx)
 				cancelRead()
 				require.NoError(t, readErr)
-				require.Equal(t, "response.failed", gjson.GetBytes(message, "type").String())
+				require.Equal(t, gjson.GetBytes(tt.upstreamEvent, "type").String(), gjson.GetBytes(message, "type").String())
+				code := firstNonEmpty(gjson.GetBytes(message, "error.code").String(), gjson.GetBytes(message, "response.error.code").String())
+				require.Equal(t, "cyber_policy", code)
 			}
 
 			select {
@@ -303,8 +306,115 @@ func TestProxyResponsesWebSocketFromClient_MarksCyberPolicyBeforeEarlyReturn(t *
 			case serverErr := <-serverErrCh:
 				var failoverErr *UpstreamFailoverError
 				require.Equal(t, tt.wantFailover, errors.As(serverErr, &failoverErr))
+				if tt.wantFailover {
+					require.Equal(t, "cyber_policy", failoverErr.OpenAIPolicyCode)
+					require.False(t, failoverErr.ShouldRetryNextAccount())
+					require.False(t, failoverErr.ShouldReportAccountScheduleFailure())
+				}
 			case <-time.After(5 * time.Second):
 				t.Fatal("waiting for ingress websocket shutdown timed out")
+			}
+		})
+	}
+}
+
+func TestOpenAIPolicyRejectionCtxPoolPairedFailureKeepsAccountNeutral(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tt := range []struct {
+		name, firstCode, firstType, terminalCode, wantCode, wantMarker string
+		wantBlocked                                                    bool
+	}{
+		{"policy", "invalid_prompt", "invalid_request_error", "server_error", "invalid_prompt", "invalid_prompt", false},
+		{"ordinary", "server_error", "server_error", "server_error", "server_error", "", true},
+		{"generic then policy", "server_error", "server_error", "invalid_prompt", "invalid_prompt", "invalid_prompt", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cfg := newOpenAIWSV2TestConfig()
+			cfg.Security.URLAllowlist.Enabled = false
+			cfg.Security.URLAllowlist.AllowInsecureHTTP = true
+			cfg.Gateway.OpenAIWS.ModeRouterV2Enabled = true
+			cfg.Gateway.OpenAIWS.IngressModeDefault = OpenAIWSIngressModeCtxPool
+			cfg.Gateway.OpenAIWS.MinIdlePerAccount = 0
+			cfg.Gateway.OpenAIWS.MaxConnsPerAccount = 1
+			cfg.Gateway.OpenAIWS.MaxIdlePerAccount = 1
+			cfg.Gateway.OpenAIWS.ReadTimeoutSeconds = 3
+			cfg.Gateway.OpenAIWS.WriteTimeoutSeconds = 3
+			captureConn := &openAIWSCaptureConn{events: [][]byte{
+				[]byte(fmt.Sprintf(`{"type":"error","error":{"code":%q,"type":%q,"message":"Please try again..."}}`, tt.firstCode, tt.firstType)),
+				[]byte(fmt.Sprintf(`{"type":"response.failed","response":{"id":"resp_policy","status":"failed","error":{"code":%q,"message":"Generation failed","misalignment":{"detail":"internal"}}}}`, tt.terminalCode)),
+			}}
+			pool := newOpenAIWSConnPool(cfg)
+			pool.setClientDialerForTest(&openAIWSCaptureDialer{conn: captureConn})
+			account := &Account{
+				ID: 5503, Name: "policy-test", Platform: PlatformOpenAI, Type: AccountTypeAPIKey,
+				Status: StatusActive, Schedulable: true, Concurrency: 1,
+				Credentials: map[string]any{"api_key": "sk-test"},
+				Extra:       map[string]any{"openai_apikey_responses_websockets_v2_mode": OpenAIWSIngressModeCtxPool},
+			}
+			repo := &openAIWSIngressCapacityShedRepo{stubOpenAIAccountRepo: stubOpenAIAccountRepo{accounts: []Account{*account}}}
+			svc := &OpenAIGatewayService{
+				cfg: cfg, accountRepo: repo, rateLimitService: NewRateLimitService(transientCooldownAccountRepo{}, nil, cfg, nil, nil),
+				httpUpstream: &httpUpstreamRecorder{}, cache: &stubGatewayCache{}, openaiWSResolver: NewOpenAIWSProtocolResolver(cfg),
+				toolCorrector: NewCodexToolCorrector(), openaiWSPool: pool,
+			}
+			// A single genuine server failure is below the transient block threshold.
+			svc.handleOpenAIWSErrorEventTransientFailure(context.Background(), nil, account, "gpt-5.1", http.Header{}, []byte(`{"type":"error","error":{"code":"server_error","type":"server_error","message":"Internal error"}}`))
+			require.False(t, svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.1"))
+			type outcome struct {
+				marker  string
+				blocked bool
+			}
+			after := make(chan outcome, 1)
+			serverDone := make(chan error, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				conn, err := coderws.Accept(w, r, nil)
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				defer func() { _ = conn.CloseNow() }()
+				readCtx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+				_, first, err := conn.Read(readCtx)
+				cancel()
+				if err != nil {
+					serverDone <- err
+					return
+				}
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = r.Clone(r.Context())
+				hooks := &OpenAIWSIngressHooks{AfterTurn: func(_ int, _ *OpenAIForwardResult, _ error) {
+					after <- outcome{marker: OpenAIPolicyRejection(c), blocked: svc.isOpenAIAccountModelRuntimeBlocked(account, "gpt-5.1")}
+				}}
+				serverDone <- svc.ProxyResponsesWebSocketFromClient(r.Context(), c, conn, account, "sk-test", first, hooks)
+			}))
+			defer server.Close()
+			dialCtx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+			client, _, err := coderws.Dial(dialCtx, "ws"+strings.TrimPrefix(server.URL, "http"), nil)
+			require.NoError(t, err)
+			defer func() { _ = client.CloseNow() }()
+			require.NoError(t, client.Write(dialCtx, coderws.MessageText, []byte(`{"type":"response.create","model":"gpt-5.1","stream":false}`)))
+			_, bare, err := client.Read(dialCtx)
+			require.NoError(t, err)
+			require.Equal(t, tt.firstCode, gjson.GetBytes(bare, "error.code").String())
+			_, terminal, err := client.Read(dialCtx)
+			require.NoError(t, err)
+			require.Equal(t, "response.failed", gjson.GetBytes(terminal, "type").String())
+			require.Equal(t, tt.wantCode, gjson.GetBytes(terminal, "response.error.code").String())
+			require.Equal(t, "Generation failed", gjson.GetBytes(terminal, "response.error.message").String())
+			require.False(t, gjson.GetBytes(terminal, "response.error.misalignment").Exists())
+			select {
+			case got := <-after:
+				require.Equal(t, tt.wantMarker, got.marker)
+				require.Equal(t, tt.wantBlocked, got.blocked)
+			case <-time.After(3 * time.Second):
+				t.Fatal("AfterTurn did not record the terminal outcome")
+			}
+			_ = client.CloseNow()
+			select {
+			case <-serverDone:
+			case <-time.After(3 * time.Second):
+				t.Fatal("ingress websocket did not terminate")
 			}
 		})
 	}

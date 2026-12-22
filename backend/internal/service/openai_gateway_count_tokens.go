@@ -50,6 +50,7 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 	account *Account,
 	body []byte,
 ) error {
+	ClearOpenAIPolicyRejection(c)
 	if account == nil {
 		writeOpenAIResponsesInputTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("responses input_tokens: missing account")
@@ -103,7 +104,8 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 			writeOpenAIResponsesInputTokensFallback(c, account, prepared, resp.StatusCode, "upstream_unsupported")
 			return nil
 		}
-		if s.rateLimitService != nil {
+		markOpenAIPolicyRejection(c, account, respBody)
+		if s.rateLimitService != nil && OpenAIPolicyRejection(c) == "" {
 			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
 		}
 		upstreamMsg := sanitizeUpstreamErrorMessage(strings.TrimSpace(extractUpstreamErrorMessage(respBody)))
@@ -117,6 +119,9 @@ func (s *OpenAIGatewayService) ForwardResponsesInputTokens(
 
 	inputTokens := gjson.GetBytes(respBody, "input_tokens")
 	if !inputTokens.Exists() {
+		if openAIHasStructuredFailure(respBody) {
+			markOpenAIPolicyRejection(c, account, respBody)
+		}
 		writeOpenAIResponsesInputTokensError(c, http.StatusBadGateway, "upstream_error", "Upstream response missing input_tokens")
 		return fmt.Errorf("responses input_tokens: upstream response missing input_tokens")
 	}
@@ -150,7 +155,7 @@ func prepareNativeOpenAIInputTokensCountRequest(body []byte, account *Account) (
 }
 
 func shouldEstimateOpenAIInputTokensLocally(account *Account) bool {
-	if account == nil || account.IsGrok() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
+	if account == nil || account.IsGrok() || account.IsMultiProtocolAPIKey() || account.RoutesProtocolByInbound() || account.Type == AccountTypeUpstream {
 		return true
 	}
 	if account.Type != AccountTypeAPIKey {
@@ -204,10 +209,7 @@ func writeOpenAIResponsesInputTokensFallback(c *gin.Context, account *Account, p
 
 func writeOpenAIResponsesInputTokensError(c *gin.Context, status int, errType, message string) {
 	c.JSON(status, gin.H{
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 
@@ -259,6 +261,7 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	body []byte,
 	defaultMappedModel string,
 ) error {
+	ClearOpenAIPolicyRejection(c)
 	if account == nil {
 		writeAnthropicCountTokensError(c, http.StatusServiceUnavailable, "api_error", "No available OpenAI accounts")
 		return fmt.Errorf("count_tokens: missing account")
@@ -271,13 +274,17 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 	// count_tokens 为 "Anthropic only"，Kimi/智谱亦无任何文档承诺。转发上游
 	// 只会常态 404，且错误还会流入账号处置逻辑误伤整账号调度；Claude Code
 	// 高频调用此端点，本地 tiktoken 估算是与 Grok 一致的既有方案。
-	if account.IsMultiProtocolAPIKey() {
+	// Ollama Cloud 同因：其 Anthropic 兼容层同样未提供该端点（上游只有
+	// /v1/responses/input_tokens），转发同样只会得到 404。
+	// Grok 无 input_tokens 端点且 GetOpenAIBaseURL 为空：composite 兼容族账号池
+	// 可选中 grok 账号，若放行会把 xAI 凭据发往 api.openai.com。
+	if account.IsMultiProtocolAPIKey() || account.IsGrok() {
 		estimated, err := estimateAnthropicCountTokensLocally(body)
 		if err != nil {
 			writeAnthropicCountTokensError(c, http.StatusBadRequest, "invalid_request_error", "Failed to parse request body")
-			return fmt.Errorf("count_tokens: estimate cn provider input tokens: %w", err)
+			return fmt.Errorf("count_tokens: estimate input tokens locally: %w", err)
 		}
-		logger.L().Debug("openai count_tokens: cn provider local estimate",
+		logger.L().Debug("openai count_tokens: local estimate",
 			zap.Int64("account_id", account.ID),
 			zap.Int("estimated_input_tokens", estimated),
 		)
@@ -345,7 +352,8 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 			return nil
 		}
 
-		if s.rateLimitService != nil {
+		markOpenAIPolicyRejection(c, account, respBody)
+		if s.rateLimitService != nil && OpenAIPolicyRejection(c) == "" {
 			s.rateLimitService.HandleUpstreamError(ctx, account, resp.StatusCode, resp.Header, respBody, prepared.UpstreamModel)
 		}
 
@@ -380,6 +388,9 @@ func (s *OpenAIGatewayService) ForwardCountTokensAsAnthropic(
 
 	inputTokens := gjson.GetBytes(respBody, "input_tokens")
 	if !inputTokens.Exists() {
+		if openAIHasStructuredFailure(respBody) {
+			markOpenAIPolicyRejection(c, account, respBody)
+		}
 		writeAnthropicCountTokensError(c, http.StatusBadGateway, "upstream_error", "Upstream response missing input_tokens")
 		return fmt.Errorf("input_tokens response missing input_tokens field")
 	}
@@ -476,18 +487,15 @@ func (s *OpenAIGatewayService) buildInputTokensUpstreamRequest(
 	}
 
 	// 账号级请求头覆写（仅 openai api_key 账号启用时生效；OAuth 路径 no-op）
-	account.ApplyHeaderOverrides(req.Header)
+	account.ApplyHeaderOverrides(req.Context(), req.Header)
 
 	return req, nil
 }
 
 func writeAnthropicCountTokensError(c *gin.Context, status int, errType, message string) {
 	c.JSON(status, gin.H{
-		"type": "error",
-		"error": gin.H{
-			"type":    errType,
-			"message": message,
-		},
+		"type":  "error",
+		"error": OpenAIErrorObject(c, errType, message),
 	})
 }
 

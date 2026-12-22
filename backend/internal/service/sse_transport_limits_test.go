@@ -300,9 +300,9 @@ func TestImageStreamLimitDoesNotFinalizePendingTerminal(t *testing.T) {
 				defer func() { _ = resp.Body.Close() }()
 				var err error
 				if oauth {
-					_, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2")
+					_, _, _, _, err = svc.handleOpenAIImagesOAuthStreamingResponse(resp, c, time.Now(), "b64_json", "image_generation", "gpt-image-2", &Account{Platform: PlatformOpenAI})
 				} else {
-					_, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), &OpenAIImagesRequest{Model: "gpt-image-2", ResponseFormat: "b64_json"})
+					_, _, _, _, err = svc.handleOpenAIImagesStreamingResponse(resp, c, time.Now(), &OpenAIImagesRequest{Model: "gpt-image-2", ResponseFormat: "b64_json"}, &Account{Platform: PlatformOpenAI})
 				}
 				require.ErrorIs(t, err, errSSETransportLimit)
 				require.NotContains(t, rec.Body.String(), "image_generation.completed")

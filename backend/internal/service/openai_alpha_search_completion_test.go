@@ -54,8 +54,21 @@ func TestAlphaSearchFallbackCompletionPreservesOutputAndCitations(t *testing.T) 
 		alphaSearchResponsesSSE("search result"),
 		"data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"search result\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://example.com/news\",\"title\":\"Example News\"}]}]}]}}\n\n",
 	} {
-		body, err := openAIAlphaSearchResponseFromResponsesSSE([]byte(wire))
+		body, err := openAIAlphaSearchResponseFromResponsesSSE(nil, nil, []byte(wire))
 		require.NoError(t, err)
 		require.JSONEq(t, `{"output":"search result","results":[{"type":"text_result","ref_id":"turn0search0","url":"https://example.com/news","title":"Example News"}]}`, string(body))
+	}
+}
+
+func TestOpenAIPolicyRejectionAlphaSearchAcceptedCompletionClearsProvisionalMarker(t *testing.T) {
+	provisional := "event: error\ndata: " + `{"type":"invalid_request_error","code":"invalid_prompt","message":"Please try again"}` + "\n\n"
+	completion := alphaSearchResponsesSSE("search result")
+	account := &Account{Platform: PlatformOpenAI}
+	for _, wire := range []string{provisional + completion, completion + provisional} {
+		c, _ := newOpenAIUpstreamErrorTestContext(t)
+		body, err := openAIAlphaSearchResponseFromResponsesSSE(c, account, []byte(wire))
+		require.NoError(t, err)
+		require.JSONEq(t, `{"output":"search result","results":[{"type":"text_result","ref_id":"turn0search0","url":"https://example.com/news","title":"Example News"}]}`, string(body))
+		require.Empty(t, OpenAIPolicyRejection(c))
 	}
 }
